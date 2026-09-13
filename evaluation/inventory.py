@@ -58,7 +58,7 @@ class DataInventory:
                     'path': str(path),
                     'sample_rate': sample_rate,
                     'frames': len(audio),
-                    'bandwidth_hz': AudioMetrics.bandwidth(audio, sample_rate),
+                    'bandwidth_hz': AudioMetrics.bandwidth(audio.astype(np.float32), sample_rate),
                 }
             )
         bandwidth = float(np.median([item['bandwidth_hz'] for item in utterances])) if len(utterances) > 0 else 0.0

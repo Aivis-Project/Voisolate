@@ -31,7 +31,8 @@ class ShortInputEvaluation:
         output_root.mkdir(parents=True, exist_ok=True)
         requests: list[dict[str, str]] = []
         observations: list[dict[str, Any]] = []
-        original_prepare = DatasetAudioSeparator._prepare_short_input
+        # 短尺パディングは公開 API にないため、実処理を差し替えて保存形式の変化だけを記録する
+        original_prepare = getattr(DatasetAudioSeparator, '_prepare_short_input')
         for sample_rate in (44100, 48000):
             time_axis = np.arange(sample_rate + 1) / sample_rate
             audio = np.stack(

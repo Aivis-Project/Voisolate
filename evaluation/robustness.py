@@ -55,7 +55,7 @@ class RobustnessEvaluation:
                 effect_scene = next(item for item in base_scenes if item['name'] == scene['name'] + '-effects')
                 effect = SceneBuilder.read(Path(effect_scene['effect']['path']), sample_rate)
                 effect = np.tile(effect, (int(np.ceil(len(clean) / len(effect))), 1))[: len(clean)]
-                active = AudioMetrics.active_samples(clean, sample_rate)
+                active = AudioMetrics.active_samples(clean.astype(np.float32), sample_rate)
                 effect *= float(
                     np.sqrt(np.mean(clean[active].astype(np.float64) ** 2))
                     / max(np.sqrt(np.mean(effect[active].astype(np.float64) ** 2)), 1e-12)

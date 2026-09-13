@@ -88,7 +88,7 @@ class SceneBuilder:
             audio = np.repeat(audio, 2, axis=1)
         elif audio.shape[1] != 2:
             raise ValueError(f'Evaluation audio must be mono or stereo: {path}')
-        return audio
+        return audio.astype(np.float32)
 
     @staticmethod
     def voice(speaker: dict[str, Any], sample_rate: int) -> tuple[Audio, list[dict[str, Any]]]:
@@ -183,7 +183,7 @@ class SceneBuilder:
         if decoded_rate != sample_rate or len(decoded) < len(audio):
             raise ValueError('Codec decoding changed the sample rate or lost input samples.')
         # AAC の最後の符号化フレームに付く余白だけを、既知の入力長で除く
-        return decoded[: len(audio)]
+        return decoded[: len(audio)].astype(np.float32)
 
     @staticmethod
     def build(inventory_path: Path, musdb_root: Path, output_root: Path, mode: str) -> None:
@@ -342,7 +342,9 @@ class SceneBuilder:
                             'directory': str(directory),
                         }
                         scenes.append(record)
-                        requests.append({'input': record['input'], 'output': str(directory / 'bb7.wav')})
+                        requests.append(
+                            {'input': str(directory / 'input.wav'), 'output': str(directory / 'bb7.wav')}
+                        )
                         if condition == 'musdb':
                             requests.append(
                                 {
