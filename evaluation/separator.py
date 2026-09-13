@@ -26,11 +26,14 @@ from voisolate.audio import AudioSource
 
 
 class SeparationEvaluation:
-    """既存の分離設定を維持したまま、評価用に正規化と実行条件を記録する。"""
+    """
+    既存の分離設定を維持したまま、評価用に正規化と実行条件を記録する。
+    """
 
     @staticmethod
     def run(request_path: Path) -> None:
-        """入力と出力の組をまとめて処理し、モデルを実行中に共有する。
+        """
+        入力と出力の組をまとめて処理し、モデルを実行中に共有する。
 
         Args:
             request_path (Path): input と output を持つ項目の配列を保存した JSON
@@ -46,12 +49,14 @@ class SeparationEvaluation:
         def record_normalize(
             wave: np.ndarray[Any, Any], max_peak: float = 1.0, min_peak: float | None = None
         ) -> np.ndarray[Any, Any]:
-            """元の正規化を実行し、その前後のピーク比を記録する。
+            """
+            元の正規化を実行し、その前後のピーク比を記録する。
 
             Args:
                 wave (np.ndarray[Any, Any]): 正規化対象の波形
                 max_peak (float): 元の呼び出しで指定された最大ピーク
                 min_peak (float | None): 元の呼び出しで指定された最小ピーク
+
             Returns:
                 np.ndarray[Any, Any]: 元の正規化関数が返した波形
             """

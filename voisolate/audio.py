@@ -16,10 +16,13 @@ type Audio = NDArray[np.float32]
 
 
 class AudioSource:
-    """ファイルと NumPy 波形に、区間読み出しと一時デコードの処理を提供する。"""
+    """
+    ファイルと NumPy 波形に、区間読み出しと一時デコードの処理を提供する。
+    """
 
     def __init__(self, source: str | Path | Audio, sample_rate: int | None = None) -> None:
-        """音声を開き、形状とサンプルレートを確認する。
+        """
+        音声を開き、形状とサンプルレートを確認する。
 
         Args:
             source (str | Path | Audio): 音声ファイル、またはサンプル順の1次元か2次元の float32 波形
@@ -90,7 +93,8 @@ class AudioSource:
                 raise ValueError('Audio must be nonempty and have a sample rate of at least 8000 Hz.')
 
     def __enter__(self) -> Self:
-        """with 文で音声の使用を開始する。
+        """
+        with 文で音声の使用を開始する。
 
         Returns:
             Self: この音声ソース
@@ -104,7 +108,8 @@ class AudioSource:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """with 文を抜けるときにファイルと一時波形を閉じる。
+        """
+        with 文を抜けるときにファイルと一時波形を閉じる。
 
         Args:
             exception_type (type[BaseException] | None): 発生した例外の型
@@ -115,7 +120,9 @@ class AudioSource:
         self.close()
 
     def close(self) -> None:
-        """開いているファイルと、このソースが作った一時波形を解放する。"""
+        """
+        開いているファイルと、このソースが作った一時波形を解放する。
+        """
 
         if self._file is not None:
             self._file.close()
@@ -125,11 +132,13 @@ class AudioSource:
             self._temporary = None
 
     def read(self, start: int, stop: int) -> Audio:
-        """サンプル番号で区間を読み、入力の外側だけを無音で埋める。
+        """
+        サンプル番号で区間を読み、入力の外側だけを無音で埋める。
 
         Args:
             start (int): 読み出し開始サンプル (負数も指定可能)
             stop (int): 読み出し終了サンプル (このサンプルは含まない)
+
         Returns:
             Audio: 指定した長さの float32 波形
         """
@@ -159,12 +168,14 @@ class AudioSource:
         return output
 
     def read_resampled(self, start_seconds: float, frames: int, sample_rate: int) -> Audio:
-        """開始時刻を保ち、区間だけを指定レートへ変換する。
+        """
+        開始時刻を保ち、区間だけを指定レートへ変換する。
 
         Args:
             start_seconds (float): 元音声での開始時刻
             frames (int): 変換後に必要なサンプル数
             sample_rate (int): 変換先のサンプルレート
+
         Returns:
             Audio: 指定した長さとレートの float32 波形
         """

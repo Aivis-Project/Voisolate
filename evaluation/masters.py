@@ -13,11 +13,14 @@ from voisolate.matching import ReferenceIndex, WaveformAlignment
 
 
 class MasterComparison:
-    """係数推定に使わない小区間で、予測した参照成分の残留を測る。"""
+    """
+    係数推定に使わない小区間で、予測した参照成分の残留を測る。
+    """
 
     @staticmethod
     def run(manifest_path: Path, output_path: Path) -> None:
-        """同じ入力窓で、整数整列、小数整列、長い FIR を比べる。
+        """
+        同じ入力窓で、整数整列、小数整列、長い FIR を比べる。
 
         Args:
             manifest_path (Path): input、reference、name、kind、positions_seconds を持つ比較対象一覧

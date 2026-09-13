@@ -14,16 +14,20 @@ from evaluation.metrics import Audio, AudioMetrics
 
 
 class EvaluationReport:
-    """歌なし基準の較正、既知の劣化の検出、候補の発話別集計を行う。"""
+    """
+    歌なし基準の較正、既知の劣化の検出、候補の発話別集計を行う。
+    """
 
     @staticmethod
     def load(path: Path, sample_rate: int, *, correct_gain: bool = False) -> Audio:
-        """評価波形を読み、既知の音量補正後にモノラル化する。
+        """
+        評価波形を読み、既知の音量補正後にモノラル化する。
 
         Args:
             path (Path): 波形の保存先
             sample_rate (int): 比較に使うサンプルレート
             correct_gain (bool): 分離時の一様な正規化ゲインを戻すか
+
         Returns:
             Audio: サンプル、1チャンネルの順に並ぶ float32 波形
         """
@@ -41,13 +45,15 @@ class EvaluationReport:
     def measure_scenes(
         scenes_path: Path, labels: tuple[str, ...], results_root: Path | None = None, split: str | None = None
     ) -> list[dict[str, Any]]:
-        """各シーンの出力から、元の発話区間を取り出して測定する。
+        """
+        各シーンの出力から、元の発話区間を取り出して測定する。
 
         Args:
             scenes_path (Path): シーン情報の JSON
             labels (tuple[str, ...]): input, bb7, cancelled, cancelled_bb7 などの評価出力名
             results_root (Path | None): Voisolate の候補出力を保存したルート
             split (str | None): 測定対象の素材分割 (None なら全分割)
+
         Returns:
             list[dict[str, Any]]: シーンと発話と条件を含む測定結果の配列
         """
@@ -105,7 +111,8 @@ class EvaluationReport:
 
     @staticmethod
     def calibrate(scenes_path: Path, jvnv_root: Path, output_path: Path) -> None:
-        """候補を使わずに上限を固定し、劣化音声が不合格になるか確かめる。
+        """
+        候補を使わずに上限を固定し、劣化音声が不合格になるか確かめる。
 
         Args:
             scenes_path (Path): 歌なし基準のシーン一覧

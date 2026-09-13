@@ -11,11 +11,14 @@ from evaluation.scenes import SceneBuilder
 
 
 class ReferenceVocals:
-    """実曲の分離リクエストと、合成シーンに対応した声の推定成分を作る。"""
+    """
+    実曲の分離リクエストと、合成シーンに対応した声の推定成分を作る。
+    """
 
     @staticmethod
     def prepare(inventory_path: Path, output_root: Path) -> None:
-        """歌入り楽曲と確認済みコーラスの、分離前の float32 WAV を保存する。
+        """
+        歌入り楽曲と確認済みコーラスの、分離前の float32 WAV を保存する。
 
         Args:
             inventory_path (Path): 評価音源の台帳
@@ -49,7 +52,8 @@ class ReferenceVocals:
 
     @staticmethod
     def assemble(scenes_path: Path, index_path: Path) -> None:
-        """分離した参照の声を、合成シーンと同じ位置と音量へ変換する。
+        """
+        分離した参照の声を、合成シーンと同じ位置と音量へ変換する。
 
         Args:
             scenes_path (Path): 評価シーンの一覧

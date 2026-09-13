@@ -25,7 +25,9 @@ ALGORITHM_REVISION = '2026-09-13.13'
 
 @dataclass(frozen=True, slots=True)
 class ReferenceMatch:
-    """同じ区間の候補として残す、参照ファイルごとの時間対応。"""
+    """
+    同じ区間の候補として残す、参照ファイルごとの時間対応。
+    """
 
     reference: str
     start_seconds: float
@@ -34,7 +36,9 @@ class ReferenceMatch:
 
 @dataclass(frozen=True, slots=True)
 class Region:
-    """検索した入力区間と、確認できた参照の対応および適用結果。"""
+    """
+    検索した入力区間と、確認できた参照の対応および適用結果。
+    """
 
     start_sample: int
     stop_sample: int
@@ -50,7 +54,9 @@ class Region:
 
 @dataclass(slots=True)
 class CancellationResult:
-    """出力波形または保存先と、入力全体の処理結果。"""
+    """
+    出力波形または保存先と、入力全体の処理結果。
+    """
 
     sample_rate: int
     frames: int
@@ -66,7 +72,8 @@ class CancellationResult:
     output_path: Path | None = None
 
     def metadata(self) -> dict[str, Any]:
-        """波形をコピーせず、JSON へ保存できる処理情報を返す。
+        """
+        波形をコピーせず、JSON へ保存できる処理情報を返す。
 
         Returns:
             dict[str, Any]: サンプル数、ピーク、参照の対応、適用と見送りの情報
@@ -88,10 +95,13 @@ class CancellationResult:
 
 
 class Canceller:
-    """同じ参照の検索用特徴を再利用し、複数の入力から対応する成分を減算する。"""
+    """
+    同じ参照の検索用特徴を再利用し、複数の入力から対応する成分を減算する。
+    """
 
     def __init__(self, references: Sequence[str | Path] = (), *, filter_taps: int = 64) -> None:
-        """参照音声を開き、短い減算フィルタの長さを設定する。
+        """
+        参照音声を開き、短い減算フィルタの長さを設定する。
 
         フィルタの推定には、参照チャンネル数とタップ数の積を一辺とする正方行列を使います。
         長いフィルタではメモリ使用量が二乗で増え、処理時間も長くなるため、通常は既定値を使います。
@@ -118,7 +128,8 @@ class Canceller:
         self._is_closed = False
 
     def __enter__(self) -> Self:
-        """with 文で参照音声の共有を開始する。
+        """
+        with 文で参照音声の共有を開始する。
 
         Returns:
             Self: この Canceller
@@ -132,7 +143,8 @@ class Canceller:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """with 文を抜けるときに参照音声を閉じる。
+        """
+        with 文を抜けるときに参照音声を閉じる。
 
         Args:
             exception_type (type[BaseException] | None): 発生した例外の型
@@ -143,7 +155,9 @@ class Canceller:
         self.close()
 
     def close(self) -> None:
-        """参照音声と検索用特徴を解放する。"""
+        """
+        参照音声と検索用特徴を解放する。
+        """
 
         self._stack.close()
         self._index = None
@@ -152,12 +166,14 @@ class Canceller:
     def cancel(
         self, audio: Audio, sample_rate: int, *, progress: Callable[[int, int], None] | None = None
     ) -> CancellationResult:
-        """NumPy 波形から参照成分を引き、同じ形状の出力を返す。
+        """
+        NumPy 波形から参照成分を引き、同じ形状の出力を返す。
 
         Args:
             audio (Audio): float32 の波形 (1次元のモノラルか、サンプルとチャンネルの2次元配列)
             sample_rate (int): 入力のサンプルレート
             progress (Callable[[int, int], None] | None): 処理済みサンプル数と全サンプル数を受け取るコールバック
+
         Returns:
             CancellationResult: 出力波形と処理情報 (入力配列は変更しない)
         """
@@ -167,7 +183,8 @@ class Canceller:
             cursor = 0
 
             def collect(chunk: Audio) -> None:
-                """出力区間を、元のサンプル位置へ格納する。
+                """
+                出力区間を、元のサンプル位置へ格納する。
 
                 Args:
                     chunk (Audio): 次に続く出力波形
@@ -189,13 +206,15 @@ class Canceller:
         overwrite: bool = False,
         progress: Callable[[int, int], None] | None = None,
     ) -> CancellationResult:
-        """音声ファイルを分割処理し、レートと長さを保った float32 WAV を保存する。
+        """
+        音声ファイルを分割処理し、レートと長さを保った float32 WAV を保存する。
 
         Args:
             input_path (str | Path): 処理対象の音声
             output_path (str | Path): WAV の保存先
             overwrite (bool): 既存の出力ファイルを置き換えるか
             progress (Callable[[int, int], None] | None): 処理済みサンプル数と全サンプル数を受け取るコールバック
+
         Returns:
             CancellationResult: 保存先と処理情報 (波形は含めない)
         """
@@ -252,12 +271,14 @@ class Canceller:
         return result
 
     def _match_window(self, source: AudioSource, start: int, target: Audio) -> tuple[ReferenceEstimate | None, Region]:
-        """1つの入力窓から参照を探し、未使用区間で確認した減算量を返す。
+        """
+        1つの入力窓から参照を探し、未使用区間で確認した減算量を返す。
 
         Args:
             source (AudioSource): 入力音声 (帯域特徴の区間読み出しに使う)
             start (int): 入力窓の先頭サンプル
             target (Audio): この窓の元波形
+
         Returns:
             tuple[ReferenceEstimate | None, Region]: 減算する参照成分と、検索または見送りの記録
         """
@@ -332,12 +353,14 @@ class Canceller:
     def _process(
         self, source: AudioSource, sink: Callable[[Audio], None], progress: Callable[[int, int], None] | None
     ) -> CancellationResult:
-        """5秒窓を2.5秒ずつ進め、減算した区間を順に出力する。
+        """
+        5秒窓を2.5秒ずつ進め、減算した区間を順に出力する。
 
         Args:
             source (AudioSource): 開いている入力音声
             sink (Callable[[Audio], None]): 順番に確定した出力区間を受け取る関数
             progress (Callable[[int, int], None] | None): 進捗を受け取る任意のコールバック
+
         Returns:
             CancellationResult: 全入力の処理結果
         """
@@ -451,13 +474,15 @@ class Canceller:
 def cancel(
     audio: Audio, sample_rate: int, references: Sequence[str | Path] = (), *, filter_taps: int = 64
 ) -> CancellationResult:
-    """NumPy 波形を1回だけ処理し、参照ファイルを閉じて結果を返す。
+    """
+    NumPy 波形を1回だけ処理し、参照ファイルを閉じて結果を返す。
 
     Args:
         audio (Audio): float32 の入力波形
         sample_rate (int): 入力のサンプルレート
         references (Sequence[str | Path]): 参照ファイルの一覧
         filter_taps (int): 減算フィルタの長さ
+
     Returns:
         CancellationResult: 出力波形と処理情報
     """
@@ -474,7 +499,8 @@ def cancel_file(
     overwrite: bool = False,
     filter_taps: int = 64,
 ) -> CancellationResult:
-    """音声ファイルを1回だけ処理し、float32 WAV と処理情報を返す。
+    """
+    音声ファイルを1回だけ処理し、float32 WAV と処理情報を返す。
 
     Args:
         input_path (str | Path): 処理対象の音声
@@ -482,6 +508,7 @@ def cancel_file(
         references (Sequence[str | Path]): 参照ファイルの一覧
         overwrite (bool): 既存の出力ファイルを置き換えるか
         filter_taps (int): 減算フィルタの長さ
+
     Returns:
         CancellationResult: 保存先と処理情報
     """

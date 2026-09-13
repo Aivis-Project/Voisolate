@@ -15,11 +15,14 @@ from voisolate import cancel_file
 
 
 class ShortInputEvaluation:
-    """短尺の float32 波形が、保存と後段処理のどこで変化するかを記録する。"""
+    """
+    短尺の float32 波形が、保存と後段処理のどこで変化するかを記録する。
+    """
 
     @staticmethod
     def run(output_root: Path) -> None:
-        """端数と1.0を超えるピークを持つ短尺音声を、通常の API で処理する。
+        """
+        端数と1.0を超えるピークを持つ短尺音声を、通常の API で処理する。
 
         Args:
             output_root (Path): 試験入力、出力、パディングの観測結果の保存先
@@ -53,11 +56,13 @@ class ShortInputEvaluation:
             requests.append({'input': str(output_path), 'output': str(output_root / f'bb7-{sample_rate}.wav')})
 
         def observe_prepare(separator: DatasetAudioSeparator, source_path: Path) -> Path:
-            """実際のパディングを実行し、保存形式と先頭区間の変化を記録する。
+            """
+            実際のパディングを実行し、保存形式と先頭区間の変化を記録する。
 
             Args:
                 separator (DatasetAudioSeparator): 現在使っている音声分離器
                 source_path (Path): 分離器へ渡す短尺 WAV
+
             Returns:
                 Path: 元の処理が返したパディング済み入力
             """

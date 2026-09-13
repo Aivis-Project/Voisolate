@@ -13,7 +13,9 @@ from voisolate.audio import Audio, AudioSource
 
 @dataclass(frozen=True, slots=True)
 class ReferenceCandidate:
-    """入力窓に似た参照ファイルと、そのファイル内での開始時刻。"""
+    """
+    入力窓に似た参照ファイルと、そのファイル内での開始時刻。
+    """
 
     reference_index: int
     start_seconds: float
@@ -22,7 +24,9 @@ class ReferenceCandidate:
 
 @dataclass(frozen=True, slots=True)
 class Alignment:
-    """入力窓から参照音声への、開始時刻と時間の進み方の対応。"""
+    """
+    入力窓から参照音声への、開始時刻と時間の進み方の対応。
+    """
 
     start_seconds: float
     rate_ratio: float
@@ -30,7 +34,9 @@ class Alignment:
 
 
 class ReferenceIndex:
-    """参照波形を常駐させず、20Hz の帯域特徴から候補区間を検索する。"""
+    """
+    参照波形を常駐させず、20Hz の帯域特徴から候補区間を検索する。
+    """
 
     ANALYSIS_RATE = 8000
     FEATURE_RATE = 20
@@ -38,7 +44,8 @@ class ReferenceIndex:
     HOP_LENGTH = 400
 
     def __init__(self, sources: list[AudioSource]) -> None:
-        """参照ごとの帯域特徴と、検索に使う周波数変換を作る。
+        """
+        参照ごとの帯域特徴と、検索に使う周波数変換を作る。
 
         Args:
             sources (list[AudioSource]): 開いている参照音声の一覧
@@ -64,12 +71,14 @@ class ReferenceIndex:
 
     @classmethod
     def extract(cls, source: AudioSource, start_seconds: float, duration_seconds: float) -> Audio:
-        """音声の帯域ごとの対数パワーを、一定の時間間隔で取り出す。
+        """
+        音声の帯域ごとの対数パワーを、一定の時間間隔で取り出す。
 
         Args:
             source (AudioSource): 開いている音声
             start_seconds (float): 特徴を求める先頭時刻
             duration_seconds (float): 対象の長さ
+
         Returns:
             Audio: 時間、16帯域の順に並ぶ float32 の特徴
         """
@@ -108,11 +117,13 @@ class ReferenceIndex:
         return features
 
     def search(self, query: Audio, limit: int = 12) -> list[ReferenceCandidate]:
-        """入力の帯域特徴から、ファイルごとの似た区間を探す。
+        """
+        入力の帯域特徴から、ファイルごとの似た区間を探す。
 
         Args:
             query (Audio): 5秒以下の入力窓の帯域特徴
             limit (int): 波形で再確認する候補の最大数
+
         Returns:
             list[ReferenceCandidate]: 類似度の高い順に並ぶ参照候補
         """
@@ -156,13 +167,16 @@ class ReferenceIndex:
 
 
 class WaveformAlignment:
-    """相互相関から、小数サンプルのずれと確認できた微小な時間伸縮を求める。"""
+    """
+    相互相関から、小数サンプルのずれと確認できた微小な時間伸縮を求める。
+    """
 
     @staticmethod
     def sample(
         source: AudioSource, start_seconds: float, frames: int, sample_rate: int, rate_ratio: float = 1.0
     ) -> Audio:
-        """参照の指定時刻から、時間対応に沿って波形を取り出す。
+        """
+        参照の指定時刻から、時間対応に沿って波形を取り出す。
 
         Args:
             source (AudioSource): 参照音声
@@ -170,6 +184,7 @@ class WaveformAlignment:
             frames (int): 入力側で必要なサンプル数
             sample_rate (int): 入力側のサンプルレート
             rate_ratio (float): 入力が1秒進む間に参照が進む秒数
+
         Returns:
             Audio: 時間対応を補正した float32 の参照波形
         """
@@ -193,11 +208,13 @@ class WaveformAlignment:
 
     @staticmethod
     def correlate(target: Audio, reference: Audio) -> tuple[float, float]:
-        """複数チャンネルの相関を調べ、最も明瞭な波形のずれを返す。
+        """
+        複数チャンネルの相関を調べ、最も明瞭な波形のずれを返す。
 
         Args:
             target (Audio): 短い入力波形
             reference (Audio): 検索の余白を含む参照波形
+
         Returns:
             tuple[float, float]: 参照の先頭からの小数サンプル位置と、絶対値の正規化相関
         """
@@ -233,13 +250,15 @@ class WaveformAlignment:
     def refine(
         cls, target: Audio, sample_rate: int, source: AudioSource, candidate: ReferenceCandidate
     ) -> Alignment | None:
-        """候補の前後を波形で検証し、時間のずれが一貫する場合に採用する。
+        """
+        候補の前後を波形で検証し、時間のずれが一貫する場合に採用する。
 
         Args:
             target (Audio): 検索対象の入力窓
             sample_rate (int): 入力のサンプルレート
             source (AudioSource): 候補の参照音声
             candidate (ReferenceCandidate): 帯域特徴で得た参照候補
+
         Returns:
             Alignment | None: 確認できた時間対応 (一致が弱い場合は None)
         """

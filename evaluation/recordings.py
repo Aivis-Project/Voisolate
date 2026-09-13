@@ -18,11 +18,14 @@ from voisolate.audio import AudioSource
 
 
 class RecordingEvaluation:
-    """入力台帳に沿って実録音を処理し、品質と処理資源の記録を分けて残す。"""
+    """
+    入力台帳に沿って実録音を処理し、品質と処理資源の記録を分けて残す。
+    """
 
     @staticmethod
     def cancel(manifest_path: Path, output_root: Path, filter_taps: int) -> None:
-        """実録音を最後まで処理し、対応曲と見送り区間を保存する。
+        """
+        実録音を最後まで処理し、対応曲と見送り区間を保存する。
 
         Args:
             manifest_path (Path): name、input、references、role を持つ録音一覧
@@ -40,7 +43,8 @@ class RecordingEvaluation:
             last_reported_at = started_at
 
             def progress(done: int, total: int) -> None:
-                """長尺処理の進捗を30秒以上の間隔で表示する。
+                """
+                長尺処理の進捗を30秒以上の間隔で表示する。
 
                 Args:
                     done (int): 確定したサンプル数
@@ -79,7 +83,8 @@ class RecordingEvaluation:
 
     @staticmethod
     def compare_prestudy(manifest_path: Path, output_path: Path) -> None:
-        """保存済みの時間対応と歌声ステムを使い、同じ窓で残留を再測定する。
+        """
+        保存済みの時間対応と歌声ステムを使い、同じ窓で残留を再測定する。
 
         Args:
             manifest_path (Path): 予備実験の行、フィルタ、声ステムと比較出力の所在
@@ -154,7 +159,8 @@ class RecordingEvaluation:
 
     @staticmethod
     def inspect(manifest_path: Path, results_root: Path, output_path: Path) -> None:
-        """全サンプルを読み直し、保存形式、未適用区間、窓境界を検証する。
+        """
+        全サンプルを読み直し、保存形式、未適用区間、窓境界を検証する。
 
         Args:
             manifest_path (Path): 処理した録音の一覧

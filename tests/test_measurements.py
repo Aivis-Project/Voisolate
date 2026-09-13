@@ -7,13 +7,8 @@ from evaluation.metrics import AudioMetrics
 
 
 def test_bandwidth_continues_after_a_spectral_gap() -> None:
-    """5〜9kHz に谷があっても、20kHz までの高域を測定へ含める。
+    """5〜9kHz に谷があっても、20kHz までの高域を測定へ含める。"""
 
-    Args:
-        None。
-    Returns:
-        None。
-    """
     sample_rate = 44100
     audio = np.random.default_rng(123).normal(0, 0.1, (sample_rate * 3, 1)).astype(np.float32)
     audio = signal.sosfiltfilt(
@@ -25,13 +20,8 @@ def test_bandwidth_continues_after_a_spectral_gap() -> None:
 
 
 def test_attenuation_remains_in_measurement() -> None:
-    """一様な減衰を指標が自由な音量合わせで消さず、その大きさを返す。
+    """一様な減衰を指標が自由な音量合わせで消さず、その大きさを返す。"""
 
-    Args:
-        None。
-    Returns:
-        None。
-    """
     sample_rate = 44100
     clean = np.random.default_rng(124).normal(0, 0.1, (sample_rate, 1)).astype(np.float32)
     metrics = AudioMetrics.measure(clean, clean * np.float32(0.5), sample_rate)

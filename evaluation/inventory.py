@@ -15,7 +15,9 @@ from evaluation.metrics import AudioMetrics
 
 
 class DataInventory:
-    """清浄な主声、参照音楽、効果音の評価用台帳を生成する。"""
+    """
+    清浄な主声、参照音楽、効果音の評価用台帳を生成する。
+    """
 
     SEED = 20260913
     EFFECT_LABELS = {
@@ -32,10 +34,12 @@ class DataInventory:
 
     @staticmethod
     def measure_speaker(task: tuple[Path, dict[str, str]]) -> dict[str, Any]:
-        """話者単位で最大10発話の実効帯域を測る。
+        """
+        話者単位で最大10発話の実効帯域を測る。
 
         Args:
             task (tuple[Path, dict[str, str]]): データセットのディレクトリと話者のメタデータ
+
         Returns:
             dict[str, Any]: 抽出した発話と、中央値による帯域選別の結果
         """
@@ -71,7 +75,8 @@ class DataInventory:
     def create(
         speech_root: Path, effects_root: Path, references_root: Path, reference_config_path: Path, output: Path
     ) -> None:
-        """評価用の入力一覧と、データをまたがない分割を保存する。
+        """
+        評価用の入力一覧と、データをまたがない分割を保存する。
 
         Args:
             speech_root (Path): 話者ごとの発話を持つ公開音声データセットのルート

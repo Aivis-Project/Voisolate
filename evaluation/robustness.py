@@ -18,11 +18,14 @@ from voisolate import Canceller
 
 
 class RobustnessEvaluation:
-    """既存の清浄音声を共有する対照を作り、候補間で同じ条件を測定する。"""
+    """
+    既存の清浄音声を共有する対照を作り、候補間で同じ条件を測定する。
+    """
 
     @staticmethod
     def build(scenes_path: Path, output_root: Path) -> None:
-        """主要評価と同じ話者から、原因を分けた追加シーンを作る。
+        """
+        主要評価と同じ話者から、原因を分けた追加シーンを作る。
 
         Args:
             scenes_path (Path): 正解ステム付きの主要評価シーン一覧
@@ -137,7 +140,8 @@ class RobustnessEvaluation:
 
     @staticmethod
     def build_alternate_voices(scenes_path: Path, output_root: Path) -> None:
-        """同じ伴奏と別の主声を、主要評価の全音量条件で確認できる配置へまとめる。
+        """
+        同じ伴奏と別の主声を、主要評価の全音量条件で確認できる配置へまとめる。
 
         Args:
             scenes_path (Path): 正解の楽器ステムから作った歌なし対を含む主要シーン一覧
@@ -179,7 +183,8 @@ class RobustnessEvaluation:
 
     @staticmethod
     def cancel(scenes_path: Path, results_root: Path, split: str) -> None:
-        """追加シーンを公開 API で処理し、同じ分離器へ渡すリクエストを作る。
+        """
+        追加シーンを公開 API で処理し、同じ分離器へ渡すリクエストを作る。
 
         Args:
             scenes_path (Path): 追加シーン一覧
@@ -206,7 +211,8 @@ class RobustnessEvaluation:
 
     @staticmethod
     def measure(scenes_path: Path, results_root: Path, calibration_path: Path, split: str, output_path: Path) -> None:
-        """清浄音声の保存と参照の適用範囲を、主要評価と同じ上限で記録する。
+        """
+        清浄音声の保存と参照の適用範囲を、主要評価と同じ上限で記録する。
 
         Args:
             scenes_path (Path): 追加シーン一覧

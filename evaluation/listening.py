@@ -15,11 +15,14 @@ from evaluation.report import EvaluationReport
 
 
 class ListeningExamples:
-    """条件ごとの失敗例、中央値付近、無作為抽出を、比較用の音声一覧へまとめる。"""
+    """
+    条件ごとの失敗例、中央値付近、無作為抽出を、比較用の音声一覧へまとめる。
+    """
 
     @staticmethod
     def export(report_path: Path, scenes_path: Path, results_root: Path, output_root: Path) -> None:
-        """最終出力の全誤差で代表例を選び、5条件の試聴用 WAV を作る。
+        """
+        最終出力の全誤差で代表例を選び、5条件の試聴用 WAV を作る。
 
         Args:
             report_path (Path): 発話別の測定結果

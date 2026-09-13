@@ -12,7 +12,9 @@ from voisolate.audio import Audio
 
 @dataclass(slots=True)
 class ReferenceEstimate:
-    """検証区間での改善量と、時間変化する音量を反映した参照成分。"""
+    """
+    検証区間での改善量と、時間変化する音量を反映した参照成分。
+    """
 
     audio: Audio
     improvement: float
@@ -21,16 +23,20 @@ class ReferenceEstimate:
 
 
 class ReferenceFilter:
-    """入力の各チャンネルを、参照の全チャンネルに掛けた短い FIR で推定する。"""
+    """
+    入力の各チャンネルを、参照の全チャンネルに掛けた短い FIR で推定する。
+    """
 
     @staticmethod
     def envelope(frames: int, sample_rate: int, ranges: list[tuple[int, int]]) -> Audio:
-        """対応を確認した範囲の内側で、減算量を滑らかに立ち上げて戻す。
+        """
+        対応を確認した範囲の内側で、減算量を滑らかに立ち上げて戻す。
 
         Args:
             frames (int): 入力窓のサンプル数
             sample_rate (int): 入力のサンプルレート
             ranges (list[tuple[int, int]]): 参照の対応を確認したサンプル範囲
+
         Returns:
             Audio: 範囲外を0とする、1次元の音量包絡
         """
@@ -49,13 +55,15 @@ class ReferenceFilter:
 
     @staticmethod
     def has_consistent_spectrum(target: Audio, prediction: Audio, sample_rate: int, block_length: int) -> bool:
-        """参照にだけ含まれる強い成分がなく、窓全体を減算できるか確認する。
+        """
+        参照にだけ含まれる強い成分がなく、窓全体を減算できるか確認する。
 
         Args:
             target (Audio): 入力窓の波形
             prediction (Audio): 短い FIR と音量で推定した参照成分
             sample_rate (int): 波形のサンプルレート
             block_length (int): FIR の推定に使う交互の小区間の長さ
+
         Returns:
             bool: 参照全体の減算を支持できる場合は True
         """
@@ -86,13 +94,15 @@ class ReferenceFilter:
 
     @staticmethod
     def estimate(target: Audio, reference: Audio, sample_rate: int, taps: int = 64) -> ReferenceEstimate | None:
-        """フィルタと音量を推定し、未使用の小区間で効果が確認できた場合に返す。
+        """
+        フィルタと音量を推定し、未使用の小区間で効果が確認できた場合に返す。
 
         Args:
             target (Audio): 入力窓の波形
             reference (Audio): 時間対応済みの参照 (入力より taps−1 サンプル長い前後余白を持つ)
             sample_rate (int): 両波形のサンプルレート
             taps (int): 参照チャンネルごとのフィルタ長
+
         Returns:
             ReferenceEstimate | None: 減算する参照成分と検証結果 (効果が確認できない場合は None)
         """

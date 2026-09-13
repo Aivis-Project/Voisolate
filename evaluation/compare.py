@@ -16,11 +16,14 @@ from voisolate.canceller import ALGORITHM_REVISION
 
 
 class CandidateComparison:
-    """合成シーンの減算、分離リクエストの準備、発話別の比較集計を行う。"""
+    """
+    合成シーンの減算、分離リクエストの準備、発話別の比較集計を行う。
+    """
 
     @staticmethod
     def cancel(scenes_path: Path, results_root: Path, split: str, filter_taps: int) -> None:
-        """清浄な対照と同じ条件で候補を実行し、分離器へ渡す音声を保存する。
+        """
+        清浄な対照と同じ条件で候補を実行し、分離器へ渡す音声を保存する。
 
         Args:
             scenes_path (Path): 固定したシーン一覧
@@ -83,7 +86,8 @@ class CandidateComparison:
 
     @staticmethod
     def measure(scenes_path: Path, results_root: Path, calibration_path: Path, split: str, output_path: Path) -> None:
-        """4条件を同じ発話で比較し、品質の到達と相対改善を別々に記録する。
+        """
+        4条件を同じ発話で比較し、品質の到達と相対改善を別々に記録する。
 
         Args:
             scenes_path (Path): 固定したシーン一覧

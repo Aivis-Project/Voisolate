@@ -20,14 +20,8 @@ from voisolate.matching import ReferenceIndex, WaveformAlignment
 
 @pytest.mark.parametrize('frames,channels', [(1, 1), (240001, 2), (480137, 6)])
 def test_unmatched_audio_keeps_samples_and_peak(frames: int, channels: int) -> None:
-    """端数のある窓と1サンプル入力でも、元波形をそのまま保持する。
+    """端数のある窓と1サンプル入力でも、元波形をそのまま保持する。"""
 
-    Args:
-        frames: 入力のサンプル数。
-        channels: 入力のチャンネル数。
-    Returns:
-        None。
-    """
     generator = np.random.default_rng(17)
     audio = generator.normal(0, 0.2, (frames, channels)).astype(np.float32)
     audio[-1, -1] = 1.23
@@ -45,13 +39,8 @@ def test_unmatched_audio_keeps_samples_and_peak(frames: int, channels: int) -> N
 
 
 def test_file_output_keeps_float_peaks_and_rejects_overwriting_input(tmp_path: Path) -> None:
-    """1.0を超えるピークを保存し、入力自身への書き込みを拒否する。
+    """1.0を超えるピークを保存し、入力自身への書き込みを拒否する。"""
 
-    Args:
-        tmp_path: 試験専用の一時ディレクトリ。
-    Returns:
-        None。
-    """
     input_path = tmp_path / 'input.wav'
     output_path = tmp_path / 'output.wav'
     audio = np.array([[1.23, -1.5], [0.1, -0.1]], dtype=np.float32)
@@ -75,13 +64,8 @@ def test_file_output_keeps_float_peaks_and_rejects_overwriting_input(tmp_path: P
 
 
 def test_cli_report_cannot_replace_audio(tmp_path: Path) -> None:
-    """JSON の保存先へ入力音声を指定したとき、処理前に拒否する。
+    """JSON の保存先へ入力音声を指定したとき、処理前に拒否する。"""
 
-    Args:
-        tmp_path: 試験専用の一時ディレクトリ。
-    Returns:
-        None。
-    """
     input_path = tmp_path / 'input.wav'
     output_path = tmp_path / 'output.wav'
     sf.write(input_path, np.ones(100, dtype=np.float32), 44100, subtype='FLOAT')
@@ -124,13 +108,8 @@ def test_cli_reports_unreadable_audio_without_a_traceback(tmp_path: Path) -> Non
 
 
 def test_fractional_alignment_keeps_high_frequency_phase() -> None:
-    """レート変換と小数サンプル整列を、解析式から作った高域の正解で検証する。
+    """レート変換と小数サンプル整列を、解析式から作った高域の正解で検証する。"""
 
-    Args:
-        None。
-    Returns:
-        None。
-    """
     source_rate = 48000
     target_rate = 44100
     time_axis = np.arange(source_rate * 3) / source_rate
@@ -147,13 +126,8 @@ def test_fractional_alignment_keeps_high_frequency_phase() -> None:
 
 
 def test_vorbis_repeated_seeks_match_sequential_decode(tmp_path: Path) -> None:
-    """Vorbis の繰り返しシークで、読み出し位置と末尾のサンプルがずれないことを確認する。
+    """Vorbis の繰り返しシークで、読み出し位置と末尾のサンプルがずれないことを確認する。"""
 
-    Args:
-        tmp_path: 試験専用の一時ディレクトリ。
-    Returns:
-        None。
-    """
     generator = np.random.default_rng(71)
     path = tmp_path / 'reference.ogg'
     audio = generator.normal(0, 0.1, (44100 * 8, 2)).astype(np.float32)
@@ -168,13 +142,8 @@ def test_vorbis_repeated_seeks_match_sequential_decode(tmp_path: Path) -> None:
 
 
 def test_reference_search_keeps_a_match_before_a_silent_tail() -> None:
-    """参照末尾の無音に生じる数値誤差より、実際に一致する位置を優先する。
+    """参照末尾の無音に生じる数値誤差より、実際に一致する位置を優先する。"""
 
-    Args:
-        None
-    Returns:
-        None
-    """
     generator = np.random.default_rng(814)
     sample_rate = 8000
     noise = generator.normal(0, 0.1, (sample_rate * 20, 2)).astype(np.float32)
@@ -192,13 +161,8 @@ def test_reference_search_keeps_a_match_before_a_silent_tail() -> None:
 
 
 def test_short_recording_rechecks_both_sides_of_a_track_change(tmp_path: Path) -> None:
-    """5秒未満の入力内で曲が切り替わっても、両側の参照を独立に確認する。
+    """5秒未満の入力内で曲が切り替わっても、両側の参照を独立に確認する。"""
 
-    Args:
-        tmp_path: 試験専用の一時ディレクトリ。
-    Returns:
-        None。
-    """
     sample_rate = 16000
     generator = np.random.default_rng(715)
     references: list[Path] = []

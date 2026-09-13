@@ -12,18 +12,22 @@ type Audio = NDArray[np.float32]
 
 
 class AudioMetrics:
-    """音声の選別と品質評価で共有する、候補に依存しない測定処理。"""
+    """
+    音声の選別と品質評価で共有する、候補に依存しない測定処理。
+    """
 
     REVISION = '2026-09-13.2'
     BANDS = ((100, 1000), (1000, 4000), (4000, 8000), (8000, 16000))
 
     @staticmethod
     def spectrum(audio: Audio, sample_rate: int) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-        """チャンネル別の短時間パワースペクトルを返す。
+        """
+        チャンネル別の短時間パワースペクトルを返す。
 
         Args:
             audio (Audio): サンプル、チャンネルの順に並ぶ波形
             sample_rate (int): 波形のサンプルレート
+
         Returns:
             tuple[NDArray[np.float64], NDArray[np.float64]]: 周波数と、周波数・時刻・チャンネル順のパワー
         """
@@ -44,11 +48,13 @@ class AudioMetrics:
 
     @staticmethod
     def bandwidth(audio: Audio, sample_rate: int) -> float:
-        """1〜2kHz の平均パワーに対して −60dB 以上の高域上端を測る。
+        """
+        1〜2kHz の平均パワーに対して −60dB 以上の高域上端を測る。
 
         Args:
             audio (Audio): 選別対象の波形
             sample_rate (int): 波形のサンプルレート
+
         Returns:
             float: 250Hz 幅で平滑化した有効帯域の上端 (無音は 0Hz)
         """
@@ -75,11 +81,13 @@ class AudioMetrics:
 
     @staticmethod
     def active_samples(audio: Audio, sample_rate: int) -> NDArray[np.bool_]:
-        """清浄な主声の最大フレーム RMS から −40dB 以内の区間を抽出する。
+        """
+        清浄な主声の最大フレーム RMS から −40dB 以内の区間を抽出する。
 
         Args:
             audio (Audio): 清浄な主声の波形
             sample_rate (int): 波形のサンプルレート
+
         Returns:
             NDArray[np.bool_]: 音量比の計算対象とするサンプルのマスク
         """
@@ -91,13 +99,15 @@ class AudioMetrics:
 
     @staticmethod
     def measure(clean: Audio, output: Audio, sample_rate: int, reference: Audio | None = None) -> dict[str, Any]:
-        """既知の正規化ゲインを戻した出力を、清浄な主声と比較する。
+        """
+        既知の正規化ゲインを戻した出力を、清浄な主声と比較する。
 
         Args:
             clean (Audio): 減算や音声分離を通していない清浄な主声
             output (Audio): 時刻と一様な正規化ゲインを補正済みの評価出力
             sample_rate (int): 両波形に共通のサンプルレート
             reference (Audio | None): 混合に使った参照側の人声成分 (省略可能)
+
         Returns:
             dict[str, Any]: 帯域別の距離、欠損、振幅変化、全誤差、参照の残留推定値
         """
@@ -170,10 +180,12 @@ class AudioMetrics:
 
     @staticmethod
     def thresholds(rows: list[dict[str, Any]]) -> dict[str, float]:
-        """歌なし基準の発話ごとの測定値から、各指標の95%点を得る。
+        """
+        歌なし基準の発話ごとの測定値から、各指標の95%点を得る。
 
         Args:
             rows (list[dict[str, Any]]): 歌なし BGM と清浄な発話を音声分離した測定結果
+
         Returns:
             dict[str, float]: 主判定に使う各指標の上限
         """
@@ -193,11 +205,13 @@ class AudioMetrics:
 
     @staticmethod
     def passes(metrics: dict[str, Any], thresholds: dict[str, float]) -> bool:
-        """同じ上限の AND 条件で、基準と候補の発話を判定する。
+        """
+        同じ上限の AND 条件で、基準と候補の発話を判定する。
 
         Args:
             metrics (dict[str, Any]): 1発話の測定値
             thresholds (dict[str, float]): 歌なし基準から固定した上限
+
         Returns:
             bool: すべての主指標が存在し、上限以下であるか
         """

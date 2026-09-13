@@ -16,7 +16,9 @@ from evaluation.metrics import Audio, AudioMetrics
 
 
 class SceneBuilder:
-    """分割済みの音源から、発話単位で測定できるシーンと対照を生成する。"""
+    """
+    分割済みの音源から、発話単位で測定できるシーンと対照を生成する。
+    """
 
     SEED = 20260913
     DURATION = 36
@@ -24,11 +26,13 @@ class SceneBuilder:
 
     @staticmethod
     def instrumental_reference(song: Path, output_root: Path) -> Path:
-        """正解の楽器ステムを足し、歌声を含まない参照を保存する。
+        """
+        正解の楽器ステムを足し、歌声を含まない参照を保存する。
 
         Args:
             song (Path): MUSDB18-HQ の1曲のディレクトリ
             output_root (Path): 評価に使う参照の保存先
+
         Returns:
             Path: float32 の楽器参照ファイル
         """
@@ -60,13 +64,15 @@ class SceneBuilder:
 
     @staticmethod
     def read(path: Path, sample_rate: int, start_seconds: float = 0, duration_seconds: float | None = None) -> Audio:
-        """指定した区間を読み、評価先のサンプルレートとステレオへそろえる。
+        """
+        指定した区間を読み、評価先のサンプルレートとステレオへそろえる。
 
         Args:
             path (Path): 音声ファイル
             sample_rate (int): 評価先のサンプルレート
             start_seconds (float): 読み出し開始秒
             duration_seconds (float | None): 読み出す長さ (None なら末尾まで)
+
         Returns:
             Audio: float32 のステレオ波形
         """
@@ -86,11 +92,13 @@ class SceneBuilder:
 
     @staticmethod
     def voice(speaker: dict[str, Any], sample_rate: int) -> tuple[Audio, list[dict[str, Any]]]:
-        """1話者の発話を、切り詰めずに間を空けて配置する。
+        """
+        1話者の発話を、切り詰めずに間を空けて配置する。
 
         Args:
             speaker (dict[str, Any]): 台帳の話者情報
             sample_rate (int): 合成シーンのサンプルレート
+
         Returns:
             tuple[Audio, list[dict[str, Any]]]: 主声の波形と元ファイルに対応する発話区間
         """
@@ -123,12 +131,14 @@ class SceneBuilder:
 
     @staticmethod
     def encode(audio: Audio, sample_rate: int, codec: str) -> Audio:
-        """混合後に配信相当の圧縮を掛け、時刻とサンプル数を保持して戻す。
+        """
+        混合後に配信相当の圧縮を掛け、時刻とサンプル数を保持して戻す。
 
         Args:
             audio (Audio): 混合済み波形
             sample_rate (int): 波形のサンプルレート
             codec (str): aac, vorbis, none のいずれか
+
         Returns:
             Audio: 元の長さへそろえた圧縮後の float32 波形
         """
@@ -177,7 +187,8 @@ class SceneBuilder:
 
     @staticmethod
     def build(inventory_path: Path, musdb_root: Path, output_root: Path, mode: str) -> None:
-        """歌なし基準、または歌入り・コーラス入りの対照付きシーンを作る。
+        """
+        歌なし基準、または歌入り・コーラス入りの対照付きシーンを作る。
 
         Args:
             inventory_path (Path): 入力台帳の JSON
