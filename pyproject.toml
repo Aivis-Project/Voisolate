@@ -1,35 +1,17 @@
 [project]
 name = "voisolate"
 version = "0.1.0"
-description = "Voisolate: WIP Voice Isolation Tool"
+description = "Reference-guided audio cancellation with native sample rate and channel preservation"
+readme = "Readme.md"
+license = "MIT"
+license-files = ["License.txt"]
 requires-python = ">=3.13,<3.15"
 dependencies = [
-    "audio-separator>=0.44.1",
-    "librosa>=0.11.0",
-    "pyloudnorm",
-    "pyworld-prebuilt>=0.3.5.post2",
+    "numpy>=2.2.0",
+    "scipy>=1.15.0",
     "soundfile",
+    "soxr>=1.0.0",
     "typer>=0.27.1",
-    # PyTorch 関連
-    "torch>=2.12.1,<2.13.0",
-    ## torchaudio は最終リリースである 2.11.x に固定する
-    "torchaudio>=2.11.0,<2.12.0",
-    ## torchcodec は PyTorch 2.12.x と互換性のあるバージョンを追加
-    "torchcodec>=0.16.0,<0.17.0",
-    # OS に応じて適切な ONNX Runtime プラグインをインストール
-    ## onnxruntime (CPU): onnxruntime-directml / onnxruntime-gpu 非対応の環境すべて
-    ## macOS x64 のみ、Intel Mac に対応する最終バージョンである onnxruntime==1.23.2 に固定
-    "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-    ## macOS arm64 / Linux aarch64 は Intel Mac 向け wheel の無い 1.24 以降を使う
-    ## (universal lock により 1.23.2 側に固定されるのを防ぐ)
-    "onnxruntime>=1.24.0,<2.0.0; (sys_platform == 'darwin' and platform_machine != 'x86_64') or (sys_platform == 'linux' and platform_machine != 'x86_64')",
-    ## onnxruntime (DirectML): Windows のみ
-    "onnxruntime-directml>=1.24.0,<2.0.0; sys_platform == 'win32'",
-    ## onnxruntime (GPU): Linux x64 のみ
-    ## CUDA 13.0 ビルドへ切り替わった 1.27.0 以降を使い、PyTorch と同じ CUDA メジャーバージョンに統一する
-    ## onnxruntime-gpu はバージョン間の CUDA / cuDNN の非互換が出やすいので、当面動作確認が取れている 1.29.x までに固定し、
-    ## それ以降のバージョンへは動作テストを行ってから適宜切り替える運用とする予定
-    "onnxruntime-gpu>=1.27.0,<1.30.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [dependency-groups]
@@ -54,25 +36,6 @@ exclude-newer = "1 week"
 [tool.uv.build-backend]
 # ルートにパッケージがあるため module-root を空にする
 module-root = ""
-
-[tool.uv.sources]
-# torch / torchaudio / torchcodec のソース指定
-# Windows x64・Linux x64: CUDA 13.0 版 / macOS・その他: PyPI から CPU 版
-torch = [
-    { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" },
-]
-torchaudio = [
-    { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" },
-]
-torchcodec = [
-    { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" },
-]
-
-# PyTorch の CUDA 13.0 版のパッケージインデックス
-[[tool.uv.index]]
-name = "pytorch-cu130"
-url = "https://download.pytorch.org/whl/cu130"
-explicit = true
 
 [tool.taskipy.tasks]
 lint = "ruff check --fix . ; pyright"
