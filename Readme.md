@@ -1,5 +1,92 @@
 # Voisolate
 
+参照音源と対応する成分を探し、入力音声から減算する Python ライブラリです。  
+BGM や楽曲の参照音源を使って、そこへ重なった発話を取り出す前処理として利用できます。  
+入力のサンプルレート、サンプル数、チャンネル数を保ち、結果は float32 WAV として保存します。
+
+## インストール
+
+Python 3.13 または 3.14 を使用します。  
+ソースから wheel を作成してインストールする場合は、次のコマンドを実行してください。
+
+```bash
+uv sync
+uv build --wheel
+uv pip install dist/voisolate-0.1.0-py3-none-any.whl
+```
+
+M4A など libsndfile で直接開けない形式の読み込みには、PATH にある FFmpeg を使用します。  
+この場合は音声全体を一時的な float32 WAV へデコードするため、その長さに応じたディスク空き容量が必要です。  
+減算処理は CPU で実行し、Voisolate 本体の推論用モデルのダウンロードは不要です。
+
+## CLI
+
+```bash
+voisolate input.wav output.wav --reference music.wav --report result.json
+
+# 複数の楽曲や別版も、ファイルごとに参照へ追加できます
+voisolate input.m4a output.wav -r track-a.wav -r track-b.wav -r track-a-another-version.wav
+```
+
+参照が確認できた区間だけを減算し、結果の JSON に対応する参照と時刻、適用または見送りの理由を保存します。  
+既存の出力を置き換える場合は `--overwrite` を指定してください。  
+入力や参照と同じファイルへの出力はエラーになります。
+
+参照には、入力で使われたものと同じ録音を指定してください。  
+残したい声まで同じ録音として参照に含まれる場合、その声も減算されます。  
+歌を残して伴奏を減らす用途では、歌声を含まない参照を用意してください。  
+入力と伴奏だけが一致し、参照側に別の歌声が含まれる場合は、その歌声が逆相で出力へ混入することがあります。
+
+検索は5秒窓を基本とし、切り替え付近を3秒以下の窓で再確認します。  
+短いジングルなど、対応する参照の長さが検索窓に足りない場面は見送ることがあります。
+
+## Python API
+
+1つのファイルを処理する場合は、`cancel_file()` を使えます。
+
+```python
+from voisolate import cancel_file
+
+result = cancel_file('input.wav', 'output.wav', references=['music.wav'])
+print(result.sample_rate, result.frames, result.output_peak)
+```
+
+同じ参照で複数の入力を処理する場合は、`Canceller` を共有すると検索用の特徴を再利用できます。  
+`with` 文を抜けると、参照ファイルと一時デコードを解放します。
+
+```python
+from voisolate import Canceller
+
+with Canceller(['music-a.wav', 'music-b.wav']) as canceller:
+    first = canceller.cancel_file('first.wav', 'first-output.wav')
+    second = canceller.cancel_file('second.wav', 'second-output.wav')
+```
+
+NumPy 波形には `cancel()` を使います。  
+配列は float32 とし、モノラルなら1次元、複数チャンネルなら `(サンプル数, チャンネル数)` の2次元で渡してください。  
+入力配列はそのまま保持され、結果の `audio` に同じ形状の出力が入ります。
+
+```python
+import soundfile as sf
+from voisolate import cancel
+
+audio, sample_rate = sf.read('input.wav', dtype='float32', always_2d=True)
+result = cancel(audio, sample_rate, references=['music.wav'])
+output_audio = result.audio
+```
+
+`result.metadata()` は、波形を含めずに JSON へ保存できる情報を返します。  
+`estimated_reference_energy_ratio` は、入力に対する推定参照成分のエネルギー比です。  
+区間を選別するための推定値として利用でき、主声の有無は別に判定する必要があります。
+
+## 音声の保存と後段の処理
+
+float32 WAV は、1.0を超えるピークも保ったまま保存します。  
+整数 PCM へ変換する場合は、保存先に合わせて音量を調整してください。  
+Big Beta 7 と組み合わせる場合は、ステレオのまま分離器へ渡し、必要なモノラル化を最後に行います。
+
+データの生成と評価に使うコードは `evaluation/` に置き、配布パッケージから分離しています。
+
 ## Development
 
 ```bash
