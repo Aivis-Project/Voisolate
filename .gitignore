@@ -153,6 +153,8 @@ cython_debug/
 
 # キャブリレーション用データ
 cabrillation-data/
+# 作品固有の曲名を含むローカルの参照設定
+evaluation/reference-config.json
 
 *.wav
 *.flac
