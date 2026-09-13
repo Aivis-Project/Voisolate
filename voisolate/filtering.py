@@ -54,7 +54,9 @@ class ReferenceFilter:
         return envelope
 
     @staticmethod
-    def has_consistent_spectrum(target: Audio, prediction: Audio, sample_rate: int, block_length: int) -> bool:
+    def has_consistent_spectrum(
+        target: Audio, prediction: Audio, sample_rate: int, block_length: int, tolerance: float = 0.005
+    ) -> bool:
         """
         参照にだけ含まれる強い成分がなく、窓全体を減算できるか確認する。
 
@@ -63,6 +65,7 @@ class ReferenceFilter:
             prediction (Audio): 短い FIR と音量で推定した参照成分
             sample_rate (int): 波形のサンプルレート
             block_length (int): FIR の推定に使う交互の小区間の長さ
+            tolerance (float): 対応が見つからない参照成分の許容割合 (参照全体のエネルギー比)
 
         Returns:
             bool: 参照全体の減算を支持できる場合は True
@@ -89,11 +92,17 @@ class ReferenceFilter:
         cross = uniform_filter1d(cross, size=frame_span, axis=2, mode='constant')
         power = uniform_filter1d(power, size=frame_span, axis=2, mode='constant')
         unsupported_energy = float(np.sum(power[cross < power * 0.75]))
-        # 参照成分の0.5%以上に対応が見つからない場合は、別歌唱などの部分一致として窓を保持する
-        return unsupported_energy <= float(np.sum(power)) * 0.005
+        # 参照成分のうち許容割合 (既定 0.5%) 以上に対応が見つからない場合は、別歌唱などの部分一致として窓を保持する
+        return unsupported_energy <= float(np.sum(power)) * tolerance
 
     @staticmethod
-    def estimate(target: Audio, reference: Audio, sample_rate: int, taps: int = 64) -> ReferenceEstimate | None:
+    def estimate(
+        target: Audio,
+        reference: Audio,
+        sample_rate: int,
+        taps: int = 64,
+        continuous: bool = False,
+    ) -> ReferenceEstimate | None:
         """
         フィルタと音量を推定し、未使用の小区間で効果が確認できた場合に返す。
 
@@ -102,6 +111,7 @@ class ReferenceFilter:
             reference (Audio): 時間対応済みの参照 (入力より taps−1 サンプル長い前後余白を持つ)
             sample_rate (int): 両波形のサンプルレート
             taps (int): 参照チャンネルごとのフィルタ長
+            continuous (bool): 隣接窓で確認済みの参照が続いている窓として、区間ごとの採用判定と音量の変化を緩やかにするか
 
         Returns:
             ReferenceEstimate | None: 減算する参照成分と検証結果 (効果が確認できない場合は None)
@@ -176,6 +186,10 @@ class ReferenceFilter:
             gains.append(float(np.clip(gain, 0, 3)))
         if len(gains) == 0:
             return None
+        # 連続した参照では音量が数秒で大きく上下することはないので、発話に引っ張られた制御点は窓の中央値の半分〜2倍に収める
+        if continuous is True:
+            median_gain = float(np.median(gains))
+            gains = [float(np.clip(gain, median_gain * 0.5, median_gain * 2)) for gain in gains]
         gain_envelope = np.interp(np.arange(len(target)), gain_positions, gains)
         prediction *= gain_envelope[:, None].astype(np.float32)
         validation_target = target[validation_mask].astype(np.float64)
@@ -183,17 +197,31 @@ class ReferenceFilter:
         validation_energy = float(np.sum(validation_target**2))
         if validation_energy < 1e-12:
             return None
-        improvement = float(
-            (2 * np.sum(validation_target * validation_prediction) - np.sum(validation_prediction**2))
-            / validation_energy,
-        )
-        if improvement < 0.002:
+        validation_cross = float(np.sum(validation_target * validation_prediction))
+        validation_prediction_energy = float(np.sum(validation_prediction**2))
+        improvement = float((2 * validation_cross - validation_prediction_energy) / validation_energy)
+        if continuous is True:
+            # 連続した参照では、発話が大きい窓でも減算を続ける
+            ## 入力全体に対する改善率は発話の大きさで決まってしまうので、推定した参照成分が未使用区間にも同じ大きさで存在するか
+            ## (参照成分に対する最小二乗ゲインが 0.5〜2 倍に収まるか) で、参照が本当に流れているかを判定する
+            if validation_prediction_energy < 1e-12:
+                return None
+            validation_gain = validation_cross / validation_prediction_energy
+            if validation_gain < 0.5 or validation_gain > 2.0:
+                return None
+        elif improvement < 0.002:
             return None
 
         # 局所的に一致が消えた区間は入力を保持し、曲の切り替わりや参照外の音を保つ
-        confirmation_length = max(taps * 4, round(sample_rate * 0.25))
-        accepted = np.zeros(len(target), dtype=np.bool_)
-        for start in range(0, len(target), confirmation_length):
+        ## 連続した参照では発話による瞬間的な相関低下を採用停止へ結び付けず、減算で区間のエネルギーが減るかだけを0.5秒単位で確かめる
+        ## 1区間だけ孤立して落ちた判定は発話の偶然相関とみなして採用側へ戻し、曲の切り替わりのように続けて落ちる区間だけを外す
+        confirmation_length = (
+            max(taps * 4, round(sample_rate * 0.5)) if continuous is True else max(taps * 4, round(sample_rate * 0.25))
+        )
+        block_count = int(np.ceil(len(target) / confirmation_length))
+        accepted_blocks = np.zeros(block_count, dtype=np.bool_)
+        for block in range(block_count):
+            start = block * confirmation_length
             stop = min(len(target), start + confirmation_length)
             predicted_chunk = prediction[start:stop].astype(np.float64)
             target_chunk = target[start:stop].astype(np.float64)
@@ -201,14 +229,22 @@ class ReferenceFilter:
             target_energy = float(np.sum(target_chunk**2))
             cross_energy = float(np.sum(predicted_chunk * target_chunk))
             correlation = cross_energy / max(np.sqrt(predicted_energy * target_energy), 1e-12)
-            if correlation >= 0.06 and 2 * cross_energy > predicted_energy:
-                accepted[start:stop] = True
+            has_energy_reduction = 2 * cross_energy > predicted_energy
+            accepted_blocks[block] = has_energy_reduction and (continuous is True or correlation >= 0.06)
+        if continuous is True:
+            for block in range(1, block_count - 1):
+                if accepted_blocks[block - 1] and accepted_blocks[block + 1]:
+                    accepted_blocks[block] = True
+        accepted = np.repeat(accepted_blocks, confirmation_length)[: len(target)]
         # クロスフェードは一致が確認できた区間の内側に置く
         edges = np.diff(np.pad(accepted.astype(np.int8), (1, 1)))
         ranges = list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist()))
         prediction *= ReferenceFilter.envelope(len(target), sample_rate, ranges)[:, None]
         # 曲の切り替わりで対応しなくなった範囲を除いてから、参照に余分な成分がないか調べる
-        if ReferenceFilter.has_consistent_spectrum(target, prediction, sample_rate, block_length) is False:
+        ## 連続した参照の途中でも、参照にだけ歌声がある別歌唱を引き続けないよう検査は残し、
+        ## 発話が強い窓で同じ録音の参照を見送らないよう許容割合だけを緩める
+        tolerance = 0.02 if continuous is True else 0.005
+        if ReferenceFilter.has_consistent_spectrum(target, prediction, sample_rate, block_length, tolerance) is False:
             return None
         input_energy = float(np.sum(target.astype(np.float64) ** 2))
         if len(ranges) == 0 or input_energy < 1e-12:

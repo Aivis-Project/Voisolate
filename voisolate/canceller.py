@@ -20,7 +20,7 @@ from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceCandidate, ReferenceIndex, WaveformAlignment
 
 
-ALGORITHM_REVISION = '2026-09-13.13'
+ALGORITHM_REVISION = '2026-09-14.2'
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,18 +380,100 @@ class Canceller:
         input_energy = 0.0
         removed_energy = 0.0
         start = 0
+        # 直近で減算を適用した参照の時間対応
+        ## BGM は数秒で止まったり戻ったりしないので、同じ参照が続いている間は検索や検証に失敗した窓もこの対応から減算する
+        track: Region | None = None
+        track_start = 0
+        track_misses = 0
+        # この窓数だけ続けて減算できなければ、曲が止まったか切り替わったとみなして追跡を終える
+        maximum_track_misses = 4
         while start < source.frames:
             stop = min(source.frames, start + window_length)
             target = source.read(start, stop)
             estimate, region = self._match_window(source, start, target)
             prediction = estimate.audio if estimate is not None else None
             window_regions = [region]
-            # 5秒全体で一致しない部分があるときは、窓内の3秒区間を重ねて曲の切り替わりを再確認する
-            ## 隣接窓の参照を流用せず、それぞれの短い区間から独立に位置を求める
-            short_length = round(source.sample_rate * 3)
             matched_samples = (
                 sum(last - first for first, last in estimate.applied_ranges) if estimate is not None else 0
             )
+            # 追跡中の参照と同じ曲・同じ時間の進み方で一致した窓は、この窓自身の位置合わせを使って連続区間として扱う
+            ## 窓単独の判定では発話が強い瞬間に減算が途切れるため、区間の採用判定を緩めた推定でやり直す
+            ## 追跡中の参照と別の曲に一致した窓は、そこから新しい追跡を始める
+            is_on_track = False
+            if (
+                track is not None
+                and track.reference is not None
+                and track.reference_start_seconds is not None
+                and region.status == 'applied'
+                and region.reference == track.reference
+                and region.reference_start_seconds is not None
+            ):
+                expected_start = track.reference_start_seconds + (start - track_start) / source.sample_rate * (
+                    track.rate_ratio if track.rate_ratio is not None else 1.0
+                )
+                is_on_track = abs(region.reference_start_seconds - expected_start) <= 0.01
+            continuation: tuple[str, float, float] | None = None
+            if is_on_track and matched_samples < len(target):
+                assert region.reference is not None and region.reference_start_seconds is not None
+                continuation = (region.reference, region.reference_start_seconds, region.rate_ratio or 1.0)
+            elif (
+                track is not None
+                and track.reference is not None
+                and track.reference_start_seconds is not None
+                and is_on_track is False
+                and (region.status == 'skipped' or matched_samples < len(target) * 0.9)
+                and track_misses < maximum_track_misses
+            ):
+                # 追跡中の参照が続いている前提で、直近の対応から進めた位置を使う
+                ratio = track.rate_ratio if track.rate_ratio is not None else 1.0
+                continuation = (
+                    track.reference,
+                    track.reference_start_seconds + (start - track_start) / source.sample_rate * ratio,
+                    ratio,
+                )
+            if continuation is not None:
+                reference_path, continuation_start, ratio = continuation
+                reference_source = next(item for item in self._references if str(item.path) == reference_path)
+                left_context = self.filter_taps - 1 - self.filter_taps // 2
+                reference = WaveformAlignment.sample(
+                    reference_source,
+                    continuation_start - left_context / source.sample_rate * ratio,
+                    len(target) + self.filter_taps - 1,
+                    source.sample_rate,
+                    ratio,
+                )
+                continued = ReferenceFilter.estimate(
+                    target, reference, source.sample_rate, self.filter_taps, continuous=True
+                )
+                if continued is not None:
+                    estimate = continued
+                    prediction = continued.audio
+                    matched_samples = sum(last - first for first, last in continued.applied_ranges)
+                    region = Region(
+                        start,
+                        stop,
+                        'applied',
+                        'validated_reference' if is_on_track else 'track_continuity',
+                        reference_path,
+                        continuation_start,
+                        ratio,
+                        alternatives=region.alternatives if is_on_track else (),
+                        estimated_reference_energy_ratio=continued.energy_ratio,
+                        applied_ranges=tuple((start + first, start + last) for first, last in continued.applied_ranges),
+                    )
+                    window_regions = [region]
+            # 追跡の更新: 減算できた窓はその対応を次の窓の予測に使い、できなかった窓は失敗回数を数える
+            if region.status == 'applied':
+                track = region
+                track_start = start
+                track_misses = 0
+            elif track is not None:
+                track_misses += 1
+                if track_misses >= maximum_track_misses:
+                    track = None
+            # 5秒全体で一致しない部分があるときは、窓内の3秒区間を重ねて曲の切り替わりを再確認する
+            ## 隣接窓の参照を流用せず、それぞれの短い区間から独立に位置を求める
+            short_length = round(source.sample_rate * 3)
             if matched_samples < len(target) * 0.9 and self._index is not None and len(target) > short_length:
                 short_prediction = np.zeros_like(target)
                 short_weights = np.zeros(len(target), dtype=np.float32)

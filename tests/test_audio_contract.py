@@ -246,3 +246,38 @@ def test_partial_final_window_keeps_continuous_overlap(is_first_applied: bool) -
         result = canceller.cancel(audio, sample_rate)
     assert result.audio is not None
     assert float(np.max(np.abs(np.diff(result.audio, axis=0)))) < 1e-4
+
+
+def test_loud_interference_does_not_break_a_continuous_reference(tmp_path: Path) -> None:
+    """参照が流れ続けている途中で大きな別音が重なっても、その窓を見送らず減算を続ける。"""
+
+    sample_rate = 16000
+    generator = np.random.default_rng(2026)
+    noise = generator.normal(0, 0.1, (sample_rate * 30, 2)).astype(np.float32)
+    coefficients = signal.butter(3, [150, 1800], btype='bandpass', fs=sample_rate, output='sos')
+    reference = np.asarray(signal.sosfilt(coefficients, noise, axis=0), dtype=np.float32)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    # 参照の 2〜22 秒を小さめに混ぜ、9〜13 秒だけ参照より約 20dB 大きい別帯域の音を重ねる
+    target = reference[sample_rate * 2 : sample_rate * 22] * np.float32(0.3)
+    burst = generator.normal(0, 0.3, (sample_rate * 4, 2)).astype(np.float32)
+    burst = np.asarray(
+        signal.sosfilt(signal.butter(3, [2500, 6000], btype='bandpass', fs=sample_rate, output='sos'), burst, axis=0),
+        dtype=np.float32,
+    )
+    target[sample_rate * 9 : sample_rate * 13] += burst
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(target, sample_rate)
+    assert result.audio is not None
+    inner = [region for region in result.regions if sample_rate * 2 <= region.start_sample < sample_rate * 15]
+    assert all(region.status == 'applied' for region in inner)
+    # 別音が重なる窓でも、窓全体へ減算が続いている
+    for region in inner:
+        covered = sum(last - first for first, last in region.applied_ranges)
+        assert covered == region.stop_sample - region.start_sample
+    residual = result.audio[sample_rate * 3 : sample_rate * 8] - target[sample_rate * 3 : sample_rate * 8]
+    error_ratio = np.sum(result.audio[sample_rate * 3 : sample_rate * 8].astype(np.float64) ** 2) / np.sum(
+        target[sample_rate * 3 : sample_rate * 8].astype(np.float64) ** 2
+    )
+    assert 10 * np.log10(error_ratio) < -12
+    assert np.max(np.abs(residual)) > 0
