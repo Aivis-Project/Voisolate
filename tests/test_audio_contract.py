@@ -315,6 +315,51 @@ def test_simultaneous_source_positions_preserve_foreground(tmp_path: Path) -> No
     assert any(len(region.alternatives) > 0 for region in result.regions)
 
 
+def test_loud_foreground_keeps_both_source_positions(tmp_path: Path) -> None:
+    """大きな別音が重なる区間でも、前後で混在を確認した両方の参照を保って減算する。"""
+
+    sample_rate = 16000
+    frames = sample_rate * 20
+    generator = np.random.default_rng(46210)
+    coefficients = signal.butter(3, [150, 1800], fs=sample_rate, btype='bandpass', output='sos')
+    reference = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.12, (sample_rate * 25, 2)), axis=0), dtype=np.float32
+    )
+    first = sample_rate * 2
+    second = first + round(sample_rate * 0.089)
+    gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
+    background = (reference[first : first + frames] * gain + reference[second : second + frames] * (1.1 - gain)).astype(
+        np.float32
+    )
+    foreground = np.zeros_like(background)
+    # 大きな別音で参照の相対的な一致度だけを下げ、位置の混在そのものは保つ
+    foreground[sample_rate * 3 : sample_rate * 8] = np.asarray(
+        signal.sosfilt(
+            signal.butter(4, [3500, 6500], fs=sample_rate, btype='bandpass', output='sos'),
+            generator.normal(0, 0.5, (sample_rate * 5, 2)),
+            axis=0,
+        ),
+        dtype=np.float32,
+    )
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(background + foreground, sample_rate)
+    assert result.audio is not None
+    selection = slice(sample_rate * 4, sample_rate * 7)
+    error = result.audio[selection].astype(np.float64) - foreground[selection]
+    # 参照の帯域で残留を測り、大きな別音の帯域に生じた推定誤差とは分けて検出する
+    error_band = np.asarray(signal.sosfilt(coefficients, error, axis=0), dtype=np.float64)
+    background_band = np.asarray(
+        signal.sosfilt(coefficients, background[selection].astype(np.float64), axis=0), dtype=np.float64
+    )
+    ratio = np.sum(error_band**2) / np.sum(background_band**2)
+    assert 10 * np.log10(ratio) < -20
+    foreground_gain = np.sum(result.audio[selection] * foreground[selection]) / np.sum(foreground[selection] ** 2)
+    assert abs(20 * np.log10(foreground_gain)) < 0.2
+    assert all(len(region.alternatives) > 0 for region in result.regions if region.status == 'applied')
+
+
 def test_scene_time_stretch_uses_positions_across_the_scene(tmp_path: Path) -> None:
     """短区間で測った速度に微小な誤差があっても、前後の参照位置からシーン全体を合わせる。"""
 

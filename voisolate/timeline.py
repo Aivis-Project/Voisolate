@@ -1,7 +1,7 @@
 """前後の波形一致から参照の対応範囲を決め、連続するシーンとして配置する。"""
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 
 import numpy as np
@@ -10,6 +10,7 @@ from scipy import fft, signal
 from scipy.ndimage import uniform_filter1d
 
 from voisolate.audio import Audio, AudioSource
+from voisolate.filtering import ReferenceFilter
 from voisolate.matching import Alignment, ReferenceCandidate, ReferenceIndex, WaveformAlignment
 
 
@@ -51,6 +52,7 @@ class MatchedScene:
     start_sample: int
     stop_sample: int
     matches: tuple[TimelineMatch, ...]
+    has_overlapping_positions: bool = False
 
 
 class TimelineAlignment:
@@ -683,7 +685,27 @@ class TimelineAlignment:
                         track.rate_ratio,
                     )
                 )
-            scenes.append(MatchedScene(first, stop, tuple(matches)))
+            scene = MatchedScene(first, stop, tuple(matches))
+            # 重なりを確認した位置はシーン全体で保持し、別の声が強くなる区間も同じ参照から減算する
+            ## 単なる時刻変更とは、観測窓に含まれる複数の短区間で両方の波形が同時に必要かを確かめて区別する
+            positions = {(match.reference_index, match.offset_seconds, match.rate_ratio) for match in matches}
+            if len(positions) > 1:
+                for position in range(first, stop, max(1, round(rate * 2.5))):
+                    last = min(stop, position + rate * 5)
+                    # 短い末尾だけの一致で併用が決まらないよう、参照検索と同じ最低3秒の観測を使う
+                    if last - position < rate * 3:
+                        break
+                    target = source.read(position, last)
+                    separate = cls.sample(scene, references, position, last, rate, should_separate_positions=True)
+                    if (
+                        ReferenceFilter.has_overlapping_positions(
+                            target, separate, references[matches[0].reference_index].channels, rate
+                        )
+                        is True
+                    ):
+                        scene = replace(scene, has_overlapping_positions=True)
+                        break
+            scenes.append(scene)
             if progress is not None:
                 progress(0.5 + (scene_index + 1) / (2 * (len(boundaries) - 1)))
         return scenes
