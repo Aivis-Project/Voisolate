@@ -1,4 +1,4 @@
-"""短い多入力フィルタで参照成分を推定し、別区間で減算の妥当性を確かめる。"""
+"""参照の対応を検証し、音色と音量を合わせた減算成分を推定する。"""
 
 from dataclasses import dataclass
 from typing import cast
@@ -24,7 +24,7 @@ class ReferenceEstimate:
 
 class ReferenceFilter:
     """
-    入力の各チャンネルを、参照の全チャンネルに掛けた短い FIR で推定する。
+    短い FIR で参照の対応を確認し、音色と音量を補正した減算成分を推定する。
     """
 
     @staticmethod
@@ -82,7 +82,7 @@ class ReferenceFilter:
         prediction_spectrum = transform.stft(prediction.T)
         times = transform.t(len(target))
         training_frames = (np.floor(np.maximum(times, 0) * sample_rate / block_length).astype(int) % 2) == 0
-        # 係数推定と同じ小区間だけを使い、残す主声の瞬間的な位相へ判定を追随させない
+        # 係数推定に使った小区間を中心とするフレームから、持続する参照成分を判定する
         ## 隣り合う3周波数と5秒を平均し、短い偶然相関と持続する参照成分の不足を区別する
         frame_span = round(sample_rate * 5 / hop_length) | 1
         cross = np.real(target_spectrum * np.conj(prediction_spectrum)) * training_frames
@@ -91,46 +91,42 @@ class ReferenceFilter:
         power = uniform_filter1d(power, size=3, axis=1, mode='constant')
         cross = uniform_filter1d(cross, size=frame_span, axis=2, mode='constant')
         power = uniform_filter1d(power, size=frame_span, axis=2, mode='constant')
+        # 入力との相関が不足した帯域のエネルギーを集計し、参照にだけある声の混入を検出する
         unsupported_energy = float(np.sum(power[cross < power * 0.75]))
-        # 参照成分のうち許容割合 (既定 0.5%) 以上に対応が見つからない場合は、別歌唱などの部分一致として窓を保持する
+        # 対応しない帯域が許容割合 (既定 0.5%) を超える場合は、別歌唱などの部分一致として窓を保持する
         return unsupported_energy <= float(np.sum(power)) * tolerance
 
     @staticmethod
-    def estimate(
+    def _fit_reference(
         target: Audio,
         reference: Audio,
-        sample_rate: int,
-        taps: int = 64,
-        continuous: bool = False,
-    ) -> ReferenceEstimate | None:
+        taps: int,
+        block_length: int,
+        gain_envelope: Audio,
+    ) -> Audio:
         """
-        フィルタと音量を推定し、未使用の小区間で効果が確認できた場合に返す。
+        既知の音量変化を含めて短い FIR を推定し、音色を合わせた参照を返す。
 
         Args:
             target (Audio): 入力窓の波形
             reference (Audio): 時間対応済みの参照 (入力より taps−1 サンプル長い前後余白を持つ)
-            sample_rate (int): 両波形のサンプルレート
             taps (int): 参照チャンネルごとのフィルタ長
-            continuous (bool): 隣接窓で確認済みの参照が続いている窓として、区間ごとの採用判定と音量の変化を緩やかにするか
+            block_length (int): 推定と検証に交互に使う小区間のサンプル数
+            gain_envelope (Audio): 前の推定で得た音量の変化 (初回はすべて1)
 
         Returns:
-            ReferenceEstimate | None: 減算する参照成分と検証結果 (効果が確認できない場合は None)
+            Audio: 短い FIR を適用した参照 (音量包絡は含めない)
         """
 
-        if len(reference) != len(target) + taps - 1:
-            raise ValueError('Aligned reference must include the FIR context samples.')
         center = taps // 2
         left_context = taps - 1 - center
         aligned = reference[left_context : left_context + len(target)]
-        block_length = max(taps * 4, round(sample_rate * 0.5))
         training_mask = (np.arange(len(target)) // block_length) % 2 == 0
-        validation_mask = ~training_mask
-        if np.count_nonzero(validation_mask) < taps * 4:
-            return None
 
-        # 交互の0.5秒区間で推定し、残りの区間を候補の比較へ残す
+        # 交互の小区間で推定し、残りの区間を候補の比較へ残す
         ## 短い FIR の正規方程式を相関から作るため、サンプル数×タップ数の行列を保持する必要がない
-        training_reference = aligned.astype(np.float64) * training_mask[:, None]
+        ## 音量包絡を説明変数側へ掛け、フェードと周波数ごとの音色の違いを分けて推定する
+        training_reference = aligned.astype(np.float64) * (training_mask * gain_envelope)[:, None]
         training_target = target.astype(np.float64) * training_mask[:, None]
         transform_length = cast(int, fft.next_fast_len(len(target) * 2))
         reference_spectrum = np.asarray(fft.rfft(training_reference, n=transform_length, axis=0))
@@ -171,27 +167,80 @@ class ReferenceFilter:
                     filters[reference_channel, :, target_channel],
                     mode='valid',
                 ).astype(np.float32)
+        return prediction
 
-        # 推定に使った区間から音量の制御点を作り、未使用区間の音量はその間を補間する
-        gain_positions: list[float] = []
-        gains: list[float] = []
-        for start in range(0, len(target), block_length * 2):
-            stop = min(len(target), start + block_length)
-            predicted_chunk = prediction[start:stop].astype(np.float64)
-            energy = float(np.sum(predicted_chunk**2))
-            if energy < 1e-12:
-                continue
-            gain = float(np.sum(predicted_chunk * target[start:stop]) / energy)
-            gain_positions.append((start + stop - 1) / 2)
-            gains.append(float(np.clip(gain, 0, 3)))
-        if len(gains) == 0:
+    @staticmethod
+    def estimate(
+        target: Audio,
+        reference: Audio,
+        sample_rate: int,
+        taps: int = 64,
+        continuous: bool = False,
+    ) -> ReferenceEstimate | None:
+        """
+        フィルタと音量を推定し、未使用の小区間で効果が確認できた場合に返す。
+
+        Args:
+            target (Audio): 入力窓の波形
+            reference (Audio): 時間対応済みの参照 (入力より taps−1 サンプル長い前後余白を持つ)
+            sample_rate (int): 両波形のサンプルレート
+            taps (int): 参照チャンネルごとのフィルタ長
+            continuous (bool): 隣接窓で確認済みの参照が続いている窓として、区間ごとの採用判定を緩めるか
+
+        Returns:
+            ReferenceEstimate | None: 減算する参照成分と検証結果 (効果が確認できない場合は None)
+        """
+
+        if len(reference) != len(target) + taps - 1:
+            raise ValueError('Aligned reference must include the FIR context samples.')
+        block_length = max(taps * 4, round(sample_rate * 0.1))
+        training_mask = (np.arange(len(target)) // block_length) % 2 == 0
+        validation_mask = ~training_mask
+        if np.count_nonzero(validation_mask) < taps * 4:
             return None
-        # 連続した参照では音量が数秒で大きく上下することはないので、発話に引っ張られた制御点は窓の中央値の半分〜2倍に収める
-        if continuous is True:
-            median_gain = float(np.median(gains))
-            gains = [float(np.clip(gain, median_gain * 0.5, median_gain * 2)) for gain in gains]
-        gain_envelope = np.interp(np.arange(len(target)), gain_positions, gains)
-        prediction *= gain_envelope[:, None].astype(np.float32)
+
+        # 音量を先に一定と仮定して音色を求め、推定した音量変化を使って音色を2回補正する
+        ## 各反復でも同じ推定区間を使い、検証区間は減算の妥当性を確かめるために残す
+        gain_envelope = np.ones(len(target), dtype=np.float32)
+        prediction = np.zeros_like(target)
+        for _ in range(3):
+            prediction = ReferenceFilter._fit_reference(target, reference, taps, block_length, gain_envelope)
+            # 前後の推定区間の相関をまとめ、重なった声による一瞬の揺れを音量変化と誤認しないようにする
+            ## 制御点は0.2秒ごとに置き、前後を含む0.5秒のうち係数推定に使ったサンプルだけを集計する
+            gain_positions: list[float] = []
+            gains: list[float] = []
+            mean_energy = float(np.mean(np.sum(prediction.astype(np.float64) ** 2, axis=1)))
+            for center in range(0, len(target), block_length * 2):
+                start = max(0, center - block_length * 2)
+                stop = min(len(target), center + block_length * 3)
+                predicted_chunk = prediction[start:stop].astype(np.float64)
+                chunk_mask = training_mask[start:stop]
+                sample_energy = np.sum(predicted_chunk**2, axis=1) * chunk_mask
+                energy = float(np.sum(sample_energy))
+                # 休符ににじんだ FIR の端だけでは音量を推定せず、前後の有音区間から補間する
+                if energy < max(mean_energy * np.count_nonzero(chunk_mask) * 0.01, 1e-12):
+                    continue
+                gain = float(np.sum(predicted_chunk * target[start:stop] * chunk_mask[:, None]) / energy)
+                # 音が偏った小区間でもフェードの時刻をずらさないよう、参照のエネルギーで制御点の位置を重み付けする
+                position = float(np.sum(np.arange(start, stop) * sample_energy) / energy)
+                # 無音が続き同じ有音区間だけを集計した場合は、前の制御点を残して次の有音区間へ進む
+                if len(gain_positions) > 0 and position <= gain_positions[-1]:
+                    continue
+                gain_positions.append(position)
+                gains.append(float(np.clip(gain, 0, 3)))
+            if len(gains) == 0:
+                return None
+            # 窓の端で音量を固定するとフェードが追従しきれないため、隣り合う制御点の傾きを端まで延長する
+            ## フェードアウトは0まで追従し、参照の音量に合わせて減算量も下げる
+            if len(gains) > 1:
+                first_slope = (gains[1] - gains[0]) / (gain_positions[1] - gain_positions[0])
+                last_slope = (gains[-1] - gains[-2]) / (gain_positions[-1] - gain_positions[-2])
+                first_gain = float(np.clip(gains[0] - gain_positions[0] * first_slope, 0, 3))
+                last_gain = float(np.clip(gains[-1] + (len(target) - 1 - gain_positions[-1]) * last_slope, 0, 3))
+                gain_positions = [0, *gain_positions, len(target) - 1]
+                gains = [first_gain, *gains, last_gain]
+            gain_envelope = np.interp(np.arange(len(target)), gain_positions, gains).astype(np.float32)
+        prediction *= gain_envelope[:, None]
         validation_target = target[validation_mask].astype(np.float64)
         validation_prediction = prediction[validation_mask].astype(np.float64)
         validation_energy = float(np.sum(validation_target**2))
@@ -251,3 +300,148 @@ class ReferenceFilter:
             return None
         energy_ratio = float(np.sum(prediction.astype(np.float64) ** 2) / input_energy)
         return ReferenceEstimate(prediction, improvement, energy_ratio, ranges)
+
+    @staticmethod
+    def refine(target: Audio, prediction: Audio, sample_rate: int) -> Audio:
+        """
+        対応を確認済みの参照成分について、音色の違いと短い音量変化を補正する。
+
+        候補の採用判定は、別の小区間で検証した FIR と音量包絡で先に済ませます。
+        選択後の補正では窓全体から音色を推定し、全帯域に共通の音量だけを短い間隔で更新します。
+
+        Args:
+            target (Audio): 入力窓の波形
+            prediction (Audio): 対応を確認した範囲だけに減算成分を持つ波形
+            sample_rate (int): 両波形のサンプルレート
+
+        Returns:
+            Audio: 音色と音量を補正した減算成分 (対応範囲の外は0)
+        """
+
+        # 約43msの波形を約11msずつ進め、参照の音色と音量を同じ周波数表現で推定する
+        ## SciPy の短時間フーリエ変換に分割と再構成を任せ、ここでは参照との差を推定する係数を求める
+        window_length = round(sample_rate * 2048 / 48000)
+        hop_length = round(sample_rate * 512 / 48000)
+        transform = signal.ShortTimeFFT.from_window(
+            'hann', sample_rate, window_length, window_length - hop_length, scale_to='magnitude'
+        )
+        reference = prediction.astype(np.float64)
+        reference_spectrum = transform.stft(reference.T).transpose(1, 2, 0)
+        target_spectrum = transform.stft(target.T).transpose(1, 2, 0)
+        channels = target.shape[1]
+        filters = np.tile(np.eye(channels), (reference_spectrum.shape[0], 1, 1)).astype(np.complex128)
+        envelope = np.ones(len(target), dtype=np.float64)
+        corrected = reference
+        for _ in range(4):
+            # 音量変化を先に参照へ掛け、窓全体で共通する音色の違いを全チャンネルから推定する
+            ## 残差の大きい時刻・帯域の重みを下げ、重なった別の声より参照との対応を強く使う
+            gain_reference = transform.stft((reference * envelope[:, None]).T).transpose(1, 2, 0)
+            for _ in range(3):
+                estimated = np.einsum('ftc,fco->fto', gain_reference, filters)
+                error = np.sum(np.abs(target_spectrum - estimated) ** 2, axis=-1)
+                error_floor = np.maximum(np.median(error, axis=1, keepdims=True) * 0.01, 1e-14)
+                weights = 1 / np.sqrt(np.maximum(error, error_floor))
+                covariance = np.einsum('ftc,ftd,ft->fcd', np.conj(gain_reference), gain_reference, weights)
+                cross = np.einsum('ftc,fto,ft->fco', np.conj(gain_reference), target_spectrum, weights)
+                # 同じ波形の左右チャンネルや無音の帯域でも、信号強度に応じた正則化で係数を確定する
+                regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
+                filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
+            # 推定した音色を参照へ適用し、音量の変化は再構成した波形への倍率として扱う
+            estimated = np.einsum('ftc,fco->fto', reference_spectrum, filters)
+            corrected = transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T
+            corrected_spectrum = transform.stft(corrected.T)
+            target_channels = target_spectrum.transpose(2, 0, 1)
+            power = np.abs(corrected_spectrum) ** 2
+            cross = np.real(target_channels * np.conj(corrected_spectrum))
+            gains = np.interp(transform.t(len(target)) * sample_rate, np.arange(len(target)), envelope)
+            for _ in range(5):
+                # 全帯域と全チャンネルをまとめ、音量の推定が特定の声の倍音だけへ追従するのを抑える
+                ## 残差がほぼ0の帯域の重みは、その帯域の時間中央値を基準に上限を置く
+                error = np.abs(target_channels - corrected_spectrum * gains) ** 2
+                error_floor = np.maximum(np.median(error, axis=2, keepdims=True) * 0.01, 1e-14)
+                weights = 1 / np.sqrt(np.maximum(error, error_floor))
+                numerator = uniform_filter1d(np.sum(cross * weights, axis=(0, 1)), size=3)
+                denominator = uniform_filter1d(np.sum(power * weights, axis=(0, 1)), size=3)
+                gains = np.clip(numerator / np.maximum(denominator, 1e-12), 0, 3)
+            envelope = np.interp(np.arange(len(target)) / sample_rate, transform.t(len(target)), gains)
+        # 音色補正で範囲の外へにじんだ成分を除き、対応を確認した場所だけを減算対象に保つ
+        corrected *= envelope[:, None]
+        corrected[np.all(prediction == 0, axis=1)] = 0
+        return corrected.astype(np.float32)
+
+    @staticmethod
+    def overlap_weights(target: Audio, prediction: Audio, sample_rate: int) -> Audio:
+        """
+        同じ位置へ重なる予測について、残留が小さい窓を重くする係数を返す。
+
+        Args:
+            target (Audio): 入力の波形
+            prediction (Audio): 音色と音量を補正し、対応範囲へフェードした参照成分
+            sample_rate (int): 波形のサンプルレート
+
+        Returns:
+            Audio: 0.5秒ごとの残留に基づき、境界を10msで滑らかにした重みの倍率
+        """
+
+        # 同じ参照を検出した窓でも、場面が混ざると片方だけ予測が弱くなるため、局所的な残留で比率を決める
+        factors = np.empty(len(target), dtype=np.float32)
+        block_length = round(sample_rate * 0.5)
+        for start in range(0, len(target), block_length):
+            stop = min(start + block_length, len(target))
+            original = target[start:stop].astype(np.float64)
+            residual = original - prediction[start:stop]
+            input_energy = float(np.sum(original**2))
+            residual_energy = float(np.sum(residual**2))
+            # 残留のエネルギー比が1%以下の窓は同じ重み100とし、微小な誤差の差より既存のクロスフェードを優先する
+            factors[start:stop] = input_energy / max(residual_energy, input_energy * 0.01, 1e-12)
+        # 比較区間の境界では倍率だけを滑らかに変え、予測波形の位相と対応範囲を保つ
+        uniform_filter1d(factors, size=max(1, round(sample_rate * 0.01)), mode='nearest', output=factors)
+        return factors
+
+    @staticmethod
+    def select_segments(
+        target: Audio, estimates: list[ReferenceEstimate], sample_rate: int, taps: int
+    ) -> tuple[Audio, list[list[tuple[int, int]]]]:
+        """
+        検証済みの参照候補を短い区間ごとに比較し、場面の切り替わりに合わせて接続する。
+
+        Args:
+            target (Audio): 入力窓の波形
+            estimates (list[ReferenceEstimate]): 同じ入力窓で対応を検証した参照候補
+            sample_rate (int): 波形のサンプルレート
+            taps (int): 候補の検証に使った FIR の長さ
+
+        Returns:
+            tuple[Audio, list[list[tuple[int, int]]]]: 接続した予測波形と、入力した候補の順序に対応する採用サンプル範囲
+        """
+
+        # 係数の推定に使わなかったサンプルで比較し、場面が切り替わる前の弱い参照も正しく選ぶ
+        ## 区間の長さは連続した参照の検証とそろえ、各時刻で残差が最も小さくなる候補を選ぶ
+        block_length = max(taps * 4, round(sample_rate * 0.5))
+        validation_mask = (np.arange(len(target)) // max(taps * 4, round(sample_rate * 0.1))) % 2 == 1
+        selected = np.empty(len(target), dtype=np.int32)
+        for start in range(0, len(target), block_length):
+            stop = min(len(target), start + block_length)
+            original = target[start:stop].astype(np.float64)
+            errors = [
+                np.sum((original - estimate.audio[start:stop])[validation_mask[start:stop]] ** 2)
+                for estimate in estimates
+            ]
+            selected[start:stop] = int(np.argmin(errors))
+
+        # 選ぶ参照が変わる境界は10msで混ぜ、各候補が検証済みの範囲にだけ重みを持たせる
+        prediction = np.zeros_like(target)
+        total_weight = np.zeros(len(target), dtype=np.float32)
+        selected_ranges: list[list[tuple[int, int]]] = []
+        for index, estimate in enumerate(estimates):
+            weight = uniform_filter1d(
+                (selected == index).astype(np.float32), size=max(1, round(sample_rate * 0.01)), mode='nearest'
+            )
+            weight *= ReferenceFilter.envelope(len(target), sample_rate, estimate.applied_ranges) > 0
+            prediction += estimate.audio * weight[:, None]
+            total_weight += weight
+            edges = np.diff(np.pad((weight > 0).astype(np.int8), (1, 1)))
+            selected_ranges.append(list(zip(np.flatnonzero(edges == 1).tolist(), np.flatnonzero(edges == -1).tolist())))
+        # 対応がある候補だけで平均し、候補がないサンプルの減算量は0に保つ
+        prediction /= np.maximum(total_weight[:, None], np.float32(1e-12))
+        return prediction, selected_ranges

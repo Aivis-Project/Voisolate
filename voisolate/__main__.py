@@ -22,7 +22,7 @@ def main(
     report: Annotated[Path | None, typer.Option(help='対応区間と処理結果を保存する JSON')] = None,
     overwrite: Annotated[bool, typer.Option(help='既存の出力ファイルを置き換える')] = False,
     filter_taps: Annotated[
-        int, typer.Option(help='参照チャンネルごとのフィルタ長。長くするとメモリ使用量と処理時間が増えます')
+        int, typer.Option(help='参照の対応を検証するフィルタ長。長くするとメモリ使用量と処理時間が増えます')
     ] = 64,
 ) -> None:
     """
@@ -34,7 +34,7 @@ def main(
         reference (list[Path] | None): 参照ファイルの一覧
         report (Path | None): 任意の処理情報の保存先
         overwrite (bool): 既存出力を置き換えるか
-        filter_taps (int): 減算フィルタの長さ
+        filter_taps (int): 参照の対応を検証する FIR の長さ
     """
 
     try:
