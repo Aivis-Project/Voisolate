@@ -7,15 +7,16 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import soundfile as sf
+import soxr
 from scipy import signal
 from typer.testing import CliRunner
 
 from voisolate import Canceller, cancel, cancel_file
 from voisolate.__main__ import app
 from voisolate.audio import Audio, AudioSource
-from voisolate.canceller import Region
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
-from voisolate.matching import ReferenceIndex, WaveformAlignment
+from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
+from voisolate.timeline import AlignmentAnchor, TimelineAlignment
 
 
 @pytest.mark.parametrize('frames,channels', [(1, 1), (240001, 2), (480137, 6)])
@@ -191,161 +192,125 @@ def test_short_recording_rechecks_both_sides_of_a_track_change(tmp_path: Path) -
     assert {region.reference for region in result.regions if region.status == 'applied'} == {
         str(path) for path in references
     }
+    assert all(
+        region.estimated_reference_energy_ratio is not None for region in result.regions if region.status == 'applied'
+    )
     error_ratio = np.sum(result.audio.astype(np.float64) ** 2) / np.sum(target.astype(np.float64) ** 2)
     assert 10 * np.log10(error_ratio) < -12
 
 
-def test_overlapping_short_matches_end_without_a_gain_step() -> None:
-    """重なった短い対応区間の片方が終わっても、減算量が急に変わらないことを確認する。"""
+def test_matched_audio_keeps_a_single_sample_tail(tmp_path: Path) -> None:
+    """対応の走査が末尾の1サンプルへ達しても、端まで同じレートと長さで処理する。"""
 
     sample_rate = 16000
-    audio = np.full((sample_rate * 10, 1), 0.3, dtype=np.float32)
-
-    def match(
-        source: AudioSource, start: int, target: Audio, previous_region: Region | None = None
-    ) -> tuple[ReferenceEstimate | None, Region]:
-        """同じ成分を予測する2つの短い窓で、片方だけが途中で終わる条件を作る。"""
-
-        if len(target) != sample_rate * 3 or start not in (0, sample_rate * 2):
-            return None, Region(start, start + len(target), 'skipped', 'no_reference_match')
-        stop = len(target) if start == 0 else sample_rate // 2
-        prediction = np.zeros_like(target)
-        prediction[:stop] = 0.3
-        if stop < len(target):
-            width = sample_rate // 100
-            prediction[stop - width : stop, 0] *= np.linspace(1, 0, width, dtype=np.float32)
-        estimate = ReferenceEstimate(prediction, 1, 1, [(0, stop)])
-        region = Region(start, start + len(target), 'applied', 'validated_reference')
-        return estimate, region
-
-    with Canceller() as canceller:
-        with (
-            patch.object(canceller, '_index', ReferenceIndex([])),
-            patch.object(canceller, '_match_window', side_effect=match),
-        ):
-            result = canceller.cancel(audio, sample_rate)
+    generator = np.random.default_rng(326)
+    reference = generator.normal(0, 0.1, (sample_rate * 32, 1)).astype(np.float32)
+    target = reference[: sample_rate * 30 + 1] * np.float32(0.3)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(target, sample_rate)
     assert result.audio is not None
-    boundary = sample_rate * 5 // 2
-    assert abs(float(result.audio[boundary, 0] - result.audio[boundary - 1, 0])) < 1e-5
+    assert result.audio.shape == target.shape
+    assert result.sample_rate == sample_rate
+    assert np.all(np.isfinite(result.audio))
+    assert result.regions[-1].stop_sample == len(target)
 
 
-@pytest.mark.parametrize('is_first_applied', [True, False])
-def test_partial_final_window_keeps_continuous_overlap(is_first_applied: bool) -> None:
-    """隣が見送り窓でも確認できた参照の減算量を保ち、対応の終端だけをフェードする。"""
+@pytest.mark.parametrize('has_stop', [False, True])
+def test_continuous_reference_keeps_foreground_through_fades_and_stops(tmp_path: Path, has_stop: bool) -> None:
+    """フェードで同じ参照を引き続け、実際の停止後と開始前の声をそのまま保つ。"""
 
     sample_rate = 16000
-    audio = np.full((sample_rate * 6, 1), 0.3, dtype=np.float32)
-
-    def match(
-        source: AudioSource, start: int, target: Audio, previous_region: Region | None = None
-    ) -> tuple[ReferenceEstimate | None, Region]:
-        """隣り合う窓の片方だけで一定の参照成分が見つかる条件を作る。"""
-
-        if (start == 0) != is_first_applied:
-            return None, Region(start, start + len(target), 'skipped', 'no_reference_match')
-        estimate = ReferenceEstimate(np.full_like(target, 0.3), 1, 1, [(0, len(target))])
-        return estimate, Region(start, start + len(target), 'applied', 'validated_reference')
-
-    with Canceller() as canceller, patch.object(canceller, '_match_window', side_effect=match):
-        result = canceller.cancel(audio, sample_rate)
+    frames = sample_rate * 16 + 137
+    generator = np.random.default_rng(20260915)
+    reference = generator.normal(0, 0.15, (sample_rate * 24, 2)).astype(np.float32)
+    coefficients = signal.butter(3, [200, 6500], fs=sample_rate, btype='bandpass', output='sos')
+    reference = np.asarray(signal.sosfilt(coefficients, reference, axis=0), dtype=np.float32)
+    time_axis = np.arange(len(reference)) / sample_rate
+    reference *= (1 + 0.6 * np.sin(2 * np.pi * time_axis * 0.73))[:, None]
+    foreground = generator.normal(0, 0.025, (frames, 2)).astype(np.float32)
+    aligned = reference[sample_rate * 3 : sample_rate * 3 + frames]
+    time_axis = np.arange(frames) / sample_rate
+    if has_stop is True:
+        gain = ((time_axis >= 2.137) & (time_axis < 12.137)) * 0.6
+    else:
+        gain = np.interp(time_axis, [0, 2, 4, 7, 9, 12, 14, 17], [0, 0, 0.8, 0.2, 0.2, 0.6, 0, 0])
+    background = aligned * gain[:, None]
+    target = (foreground + background).astype(np.float32)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(target, sample_rate)
     assert result.audio is not None
-    # 対応する窓だけを平均するため、重なっている見送り窓から参照成分が戻らない
-    start, stop = (0.1, 4.9) if is_first_applied else (2.6, 5.9)
-    assert np.max(np.abs(result.audio[round(start * sample_rate) : round(stop * sample_rate)])) < 1e-6
-    # 対応の有無が切り替わる箇所は、10ms のフェードで0へ接続する
-    assert float(np.max(np.abs(np.diff(result.audio, axis=0)))) <= 0.3 / (sample_rate // 100 - 1) + 1e-6
+    assert result.audio.shape == target.shape
+    # 5秒単位の採用判定で穴が開くと、正解の声との差へ参照がそのまま残る
+    error = result.audio.astype(np.float64) - foreground
+    ratio = np.sum(error**2) / np.sum(background**2)
+    assert 10 * np.log10(ratio) < -25
+    # 音の切り替えから10ms以上離れた、参照がない場所の声は元の波形を保つ
+    absent = (
+        (time_axis < 2.127) | (time_axis >= 12.147) if has_stop is True else (time_axis < 1.99) | (time_axis >= 14.01)
+    )
+    np.testing.assert_array_equal(result.audio[absent], target[absent])
 
 
-def test_zero_prediction_inside_matched_range_keeps_adjacent_cancellation() -> None:
-    """対応範囲の内側で片方の予測が0になっても、隣の窓の減算量を保つ。"""
+def test_scene_time_adjustment_keeps_the_same_reference(tmp_path: Path) -> None:
+    """同じシーンの途中に短い遅延変更があっても、両側の波形対応を保って減算する。"""
 
     sample_rate = 16000
-    audio = np.full((sample_rate * 6, 1), 0.3, dtype=np.float32)
-
-    def match(
-        source: AudioSource, start: int, target: Audio, previous_region: Region | None = None
-    ) -> tuple[ReferenceEstimate | None, Region]:
-        """片方の窓だけで局所的な推定音量が0になり、対応範囲はつながっている条件を作る。"""
-
-        prediction = np.full_like(target, 0.3)
-        if start == 0:
-            prediction[sample_rate * 3 :] = 0
-        estimate = ReferenceEstimate(prediction, 1, 1, [(0, len(target))])
-        return estimate, Region(start, start + len(target), 'applied', 'validated_reference')
-
-    with Canceller() as canceller, patch.object(canceller, '_match_window', side_effect=match):
-        result = canceller.cancel(audio, sample_rate)
+    frames = sample_rate * 16
+    generator = np.random.default_rng(8279)
+    reference = generator.normal(0, 0.12, (sample_rate * 24, 2)).astype(np.float32)
+    reference *= (1 + 0.5 * np.sin(np.arange(len(reference)) / sample_rate * 3.7))[:, None]
+    boundary = round(sample_rate * 7.113)
+    first = sample_rate * 3
+    second = first + round(sample_rate * 0.073)
+    background = np.concatenate((reference[first : first + boundary], reference[second + boundary : second + frames]))
+    foreground = generator.normal(0, 0.01, background.shape).astype(np.float32)
+    target = foreground + background
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(target, sample_rate)
     assert result.audio is not None
-    # 音量推定が0になった窓の重みを外し、同じ参照を確認できた隣の窓で減算を続ける
-    assert np.max(np.abs(result.audio[round(sample_rate * 3.2) : round(sample_rate * 4.8)])) < 1e-6
-    # 予測の有無が切り替わる場所も、10ms のフェード内で滑らかに接続する
-    assert float(np.max(np.abs(np.diff(result.audio, axis=0)))) <= 0.3 / (sample_rate // 100 - 1) + 1e-6
-
-
-@pytest.mark.parametrize('is_short_search', [False, True])
-def test_weak_prediction_keeps_the_better_adjacent_cancellation(is_short_search: bool) -> None:
-    """通常窓と短い再検索のどちらでも、隣のよく一致する予測で参照を減らす。"""
-
-    sample_rate = 16000
-    audio = np.full((sample_rate * (5 if is_short_search else 6), 1), 0.3, dtype=np.float32)
-
-    def match(
-        source: AudioSource, start: int, target: Audio, previous_region: Region | None = None
-    ) -> tuple[ReferenceEstimate | None, Region]:
-        """隣接窓の片方だけで参照の予測音量が小さくなる条件を作る。"""
-
-        # 再検索を検証する場合は、通常窓で見送り、重なる2つの短い窓だけで対応を返す
-        if is_short_search is True and len(target) > sample_rate * 3:
-            return None, Region(start, start + len(target), 'skipped', 'no_reference_match')
-        prediction = np.full_like(target, 0.006 if start == 0 else 0.3)
-        estimate = ReferenceEstimate(prediction, 1, 1, [(0, len(target))])
-        return estimate, Region(start, start + len(target), 'applied', 'validated_reference')
-
-    def keep_prediction(target: Audio, prediction: Audio, sample_rate: int) -> Audio:
-        """補正済みの予測として、入力された減算成分をそのまま返す。"""
-
-        return prediction
-
-    # 補正済みの予測同士の重ね合わせを確認するため、音色と音量の追加推定は固定する
-    with (
-        Canceller() as canceller,
-        patch.object(canceller, '_match_window', side_effect=match),
-        patch.object(canceller, '_index', ReferenceIndex([]) if is_short_search else None),
-        patch.object(ReferenceFilter, 'refine', side_effect=keep_prediction),
+    # 接続の10msを除く両側で、参照だけが減り、別に重ねた音声は残る
+    for start, stop in (
+        (sample_rate, boundary - sample_rate // 100),
+        (boundary + sample_rate // 100, frames - sample_rate),
     ):
-        result = canceller.cancel(audio, sample_rate)
-    assert result.audio is not None
-    # 同じ参照を十分に予測できる窓がある範囲では、弱い予測が重なっても残留を小さく保つ
-    start, stop, upper = (2.2, 2.8, 0.03) if is_short_search else (3.2, 4.8, 0.02)
-    assert np.max(np.abs(result.audio[round(sample_rate * start) : round(sample_rate * stop)])) < upper
-    assert float(np.max(np.abs(np.diff(result.audio, axis=0)))) <= 0.3 / (sample_rate // 100 - 1) + 1e-6
+        error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
+        ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
+        assert 10 * np.log10(ratio) < -25
 
 
-def test_refined_reference_keeps_internal_range_fades() -> None:
-    """音色補正で境界付近の振幅が変わっても、窓内の対応範囲へ滑らかに接続する。"""
+def test_scene_time_stretch_uses_positions_across_the_scene(tmp_path: Path) -> None:
+    """短区間で測った速度に微小な誤差があっても、前後の参照位置からシーン全体を合わせる。"""
 
     sample_rate = 16000
-    audio = np.full((sample_rate * 5, 1), 0.3, dtype=np.float32)
-    ranges = [(sample_rate, sample_rate * 4)]
-
-    def match(
-        source: AudioSource, start: int, target: Audio, previous_region: Region | None = None
-    ) -> tuple[ReferenceEstimate | None, Region]:
-        """窓内の途中だけで一定の参照が見つかる条件を作る。"""
-
-        prediction = target * ReferenceFilter.envelope(len(target), sample_rate, ranges)[:, None]
-        return ReferenceEstimate(prediction, 1, 1, ranges), Region(
-            start, start + len(target), 'applied', 'validated_reference'
-        )
-
-    with Canceller() as canceller, patch.object(canceller, '_match_window', side_effect=match):
-        result = canceller.cancel(audio, sample_rate)
+    frames = sample_rate * 30
+    generator = np.random.default_rng(10983)
+    coefficients = signal.butter(3, [150, 5000], fs=sample_rate, btype='bandpass', output='sos')
+    reference = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.1, (sample_rate * 45, 2)), axis=0), dtype=np.float32
+    )
+    background = soxr.resample(reference[sample_rate * 5 :], sample_rate * 0.999, sample_rate, quality='HQ')[:frames]
+    foreground = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.01, (frames, 2)), axis=0), dtype=np.float32
+    )
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    # 区間ごとの参照位置は合っていても、速度に小さな誤差が残る観測を再現する
+    ## 1つの観測の速度だけをシーン全体へ延ばすと、正しい位置が分かっている後続区間までずれてしまう
+    anchors = [AlignmentAnchor(time, 0, Alignment(5 + time * 0.999, 0.999004, 0.9)) for time in np.arange(0, 27.5, 2.5)]
+    with patch.object(TimelineAlignment, 'collect', return_value=anchors), Canceller([path]) as canceller:
+        result = canceller.cancel(background + foreground, sample_rate)
     assert result.audio is not None
-    # フェードの最初と最後の1サンプルで、10ms の立ち上がりより大きな段差が生じないことを確かめる
-    for boundary in (sample_rate + 1, sample_rate * 4 - 1):
-        assert abs(float(result.audio[boundary, 0] - result.audio[boundary - 1, 0])) <= 0.3 / (sample_rate // 100 - 1)
-    assert np.array_equal(result.audio[:sample_rate], audio[:sample_rate])
-    assert np.array_equal(result.audio[sample_rate * 4 :], audio[sample_rate * 4 :])
+    # 前半と後半の両方で、参照の残留が小さく、重ねた音声は保たれることを確認する
+    for start, stop in ((sample_rate, sample_rate * 10), (sample_rate * 20, sample_rate * 29)):
+        error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
+        ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
+        assert 10 * np.log10(ratio) < -38
 
 
 def test_scene_change_keeps_quiet_reference_before_loud_reference() -> None:
@@ -380,6 +345,33 @@ def test_scene_change_keeps_quiet_reference_before_loud_reference() -> None:
     assert len(ranges[0]) > 0 and len(ranges[1]) > 0
 
 
+def test_adjacent_scenes_keep_cancelling_at_the_cut(tmp_path: Path) -> None:
+    """別の抜粋へ直結する境界でも、参照の減算量を保つ。"""
+
+    sample_rate = 16000
+    generator = np.random.default_rng(822)
+    coefficients = signal.butter(3, [150, 5000], btype='bandpass', fs=sample_rate, output='sos')
+    reference = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.1, (sample_rate * 32, 2)), axis=0), dtype=np.float32
+    )
+    foreground = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.025, (sample_rate * 16, 2)), axis=0), dtype=np.float32
+    )
+    background = np.concatenate(
+        (reference[sample_rate * 2 : sample_rate * 10], reference[sample_rate * 20 : sample_rate * 28])
+    )
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(background + foreground, sample_rate)
+    assert result.audio is not None
+    # 切り替えの両側10msを測り、各シーンの端で減算が弱くなる不具合を捕捉する
+    start, stop = round(sample_rate * 7.99), round(sample_rate * 8.01)
+    error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
+    ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
+    assert 10 * np.log10(ratio) < -25
+
+
 def test_loud_interference_does_not_break_a_continuous_reference(tmp_path: Path) -> None:
     """参照が流れ続けている途中で大きな別音が重なっても、その窓を見送らず減算を続ける。"""
 
@@ -401,7 +393,12 @@ def test_loud_interference_does_not_break_a_continuous_reference(tmp_path: Path)
     with Canceller([path]) as canceller:
         result = canceller.cancel(target, sample_rate)
     assert result.audio is not None
-    inner = [region for region in result.regions if sample_rate * 2 <= region.start_sample < sample_rate * 15]
+    inner = [
+        region
+        for region in result.regions
+        if region.start_sample < sample_rate * 13 and region.stop_sample > sample_rate * 9
+    ]
+    assert len(inner) > 0
     assert all(region.status == 'applied' for region in inner)
     # 別音が重なる窓でも、窓全体へ減算が続いている
     for region in inner:
@@ -413,6 +410,38 @@ def test_loud_interference_does_not_break_a_continuous_reference(tmp_path: Path)
     )
     assert 10 * np.log10(error_ratio) < -12
     assert np.max(np.abs(residual)) > 0
+    # 別音が重なった中央でも、正解との差を参照のエネルギーから15dB以上減らせることを確認する
+    error = result.audio[sample_rate * 9 : sample_rate * 13].astype(np.float64) - burst
+    background = reference[sample_rate * 11 : sample_rate * 15] * np.float32(0.3)
+    assert 10 * np.log10(np.sum(error**2) / np.sum(background.astype(np.float64) ** 2)) < -15
+
+
+def test_refinement_tracks_gain_above_window_average() -> None:
+    """元音源の大きな音を強く下げて混ぜた場合も、静かな部分の減算量を保つ。"""
+
+    sample_rate = 48000
+    frames = sample_rate * 5
+    times = np.arange(frames) / sample_rate
+    generator = np.random.default_rng(325084)
+    coefficients = signal.butter(3, [150, 6000], btype='bandpass', fs=sample_rate, output='sos')
+    reference = np.asarray(signal.sosfilt(coefficients, generator.normal(0, 1, (frames, 2)), axis=0), dtype=np.float32)
+    # 参照の後半は10倍大きいが、入力ではその音量を強く下げ、独立した声を同じ大きさで重ねる
+    ## 窓全体の平均から音量を求めると、前半の減算に必要な倍率が3倍を超える条件になる
+    reference *= np.interp(times, [0, 1.9, 2.1, 5], [0.04, 0.04, 0.4, 0.4])[:, None]
+    gains = np.interp(times, [0, 1.9, 2.1, 5], [0.8, 0.8, 0.02, 0.02])
+    foreground = np.asarray(
+        signal.sosfilt(coefficients, generator.normal(0, 0.002, (frames, 2)), axis=0), dtype=np.float32
+    )
+    background = reference * gains[:, None]
+    target = (foreground + background).astype(np.float32)
+    output = target - ReferenceFilter.refine(target, reference, sample_rate)
+    # 前半の残留が小さく、全体でも重ねた声の音量が保たれることを確認する
+    first, stop = sample_rate // 2, sample_rate * 3 // 2
+    error = output[first:stop].astype(np.float64) - foreground[first:stop]
+    assert 10 * np.log10(np.sum(error**2) / np.sum(background[first:stop] ** 2)) < -35
+    foreground_energy = np.sum(foreground.astype(np.float64) ** 2)
+    voice_gain = np.sum(output.astype(np.float64) * foreground) / foreground_energy
+    assert 0.98 < voice_gain < 1.01
 
 
 @pytest.mark.parametrize('has_pause', [False, True])

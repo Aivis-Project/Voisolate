@@ -21,9 +21,7 @@ def main(
     ] = None,
     report: Annotated[Path | None, typer.Option(help='対応区間と処理結果を保存する JSON')] = None,
     overwrite: Annotated[bool, typer.Option(help='既存の出力ファイルを置き換える')] = False,
-    filter_taps: Annotated[
-        int, typer.Option(help='参照の対応を検証するフィルタ長。長くするとメモリ使用量と処理時間が増えます')
-    ] = 64,
+    filter_taps: Annotated[int, typer.Option(help='参照と入力のチャンネル数が異なる場合の変換用フィルタ長')] = 64,
 ) -> None:
     """
     音声を減算処理し、保存先と適用件数を表示する。
@@ -34,7 +32,7 @@ def main(
         reference (list[Path] | None): 参照ファイルの一覧
         report (Path | None): 任意の処理情報の保存先
         overwrite (bool): 既存出力を置き換えるか
-        filter_taps (int): 参照の対応を検証する FIR の長さ
+        filter_taps (int): チャンネル数が異なる参照の変換に使う FIR 長
     """
 
     try:
@@ -62,7 +60,7 @@ def main(
         raise typer.Exit(1) from exception
     applied = sum(region.status == 'applied' for region in result.regions)
     typer.echo(
-        f'{output_path} に保存しました。参照を減算した窓: {applied}/{len(result.regions)}、出力ピーク: {result.output_peak:.6f}'
+        f'{output_path} に保存しました。参照を減算した区間: {applied}/{len(result.regions)}、出力ピーク: {result.output_peak:.6f}'
     )
 
 

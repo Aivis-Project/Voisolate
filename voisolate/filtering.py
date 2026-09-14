@@ -97,7 +97,7 @@ class ReferenceFilter:
         return unsupported_energy <= float(np.sum(power)) * tolerance
 
     @staticmethod
-    def _fit_reference(
+    def fit_reference(
         target: Audio,
         reference: Audio,
         taps: int,
@@ -204,7 +204,7 @@ class ReferenceFilter:
         gain_envelope = np.ones(len(target), dtype=np.float32)
         prediction = np.zeros_like(target)
         for _ in range(3):
-            prediction = ReferenceFilter._fit_reference(target, reference, taps, block_length, gain_envelope)
+            prediction = ReferenceFilter.fit_reference(target, reference, taps, block_length, gain_envelope)
             # 前後の推定区間の相関をまとめ、重なった声による一瞬の揺れを音量変化と誤認しないようにする
             ## 制御点は0.2秒ごとに置き、前後を含む0.5秒のうち係数推定に使ったサンプルだけを集計する
             gain_positions: list[float] = []
@@ -306,8 +306,8 @@ class ReferenceFilter:
         """
         対応を確認済みの参照成分について、音色の違いと短い音量変化を補正する。
 
-        候補の採用判定は、別の小区間で検証した FIR と音量包絡で先に済ませます。
-        選択後の補正では窓全体から音色を推定し、全帯域に共通の音量だけを短い間隔で更新します。
+        参照の時間対応と適用範囲が確定した後に使います。
+        音色は窓全体から推定し、全帯域に共通の音量だけを短い間隔で更新します。
 
         Args:
             target (Audio): 入力窓の波形
@@ -329,23 +329,30 @@ class ReferenceFilter:
         reference_spectrum = transform.stft(reference.T).transpose(1, 2, 0)
         target_spectrum = transform.stft(target.T).transpose(1, 2, 0)
         channels = target.shape[1]
-        filters = np.tile(np.eye(channels), (reference_spectrum.shape[0], 1, 1)).astype(np.complex128)
+        # 最初に全帯域で共通するチャンネル関係を求め、極性や大まかな音量差を合わせる
+        ## 音量を一定としたまま音色を推定し始めると、フェードによる差まで音色に取り込んでしまう
+        covariance = reference.T @ reference
+        regularization = max(float(np.trace(covariance)) * 1e-5, 1e-12)
+        mapping = np.linalg.solve(covariance + np.eye(channels) * regularization, reference.T @ target)
+        filters = np.tile(mapping, (reference_spectrum.shape[0], 1, 1)).astype(np.complex128)
         envelope = np.ones(len(target), dtype=np.float64)
         corrected = reference
-        for _ in range(4):
-            # 音量変化を先に参照へ掛け、窓全体で共通する音色の違いを全チャンネルから推定する
-            ## 残差の大きい時刻・帯域の重みを下げ、重なった別の声より参照との対応を強く使う
-            gain_reference = transform.stft((reference * envelope[:, None]).T).transpose(1, 2, 0)
-            for _ in range(3):
-                estimated = np.einsum('ftc,fco->fto', gain_reference, filters)
-                error = np.sum(np.abs(target_spectrum - estimated) ** 2, axis=-1)
-                error_floor = np.maximum(np.median(error, axis=1, keepdims=True) * 0.01, 1e-14)
-                weights = 1 / np.sqrt(np.maximum(error, error_floor))
-                covariance = np.einsum('ftc,ftd,ft->fcd', np.conj(gain_reference), gain_reference, weights)
-                cross = np.einsum('ftc,fto,ft->fco', np.conj(gain_reference), target_spectrum, weights)
-                # 同じ波形の左右チャンネルや無音の帯域でも、信号強度に応じた正則化で係数を確定する
-                regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
-                filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
+        for iteration in range(5):
+            # 初回に音量変化を求めてから、音色と音量を交互に4回更新する
+            if iteration > 0:
+                # 音量変化を先に参照へ掛け、窓全体で共通する音色の違いを全チャンネルから推定する
+                ## 残差の大きい時刻・帯域の重みを下げ、重なった別の声より参照との対応を強く使う
+                gain_reference = transform.stft((reference * envelope[:, None]).T).transpose(1, 2, 0)
+                for _ in range(3):
+                    estimated = np.einsum('ftc,fco->fto', gain_reference, filters)
+                    error = np.sum(np.abs(target_spectrum - estimated) ** 2, axis=-1)
+                    error_floor = np.maximum(np.median(error, axis=1, keepdims=True) * 0.01, 1e-14)
+                    weights = 1 / np.sqrt(np.maximum(error, error_floor))
+                    covariance = np.einsum('ftc,ftd,ft->fcd', np.conj(gain_reference), gain_reference, weights)
+                    cross = np.einsum('ftc,fto,ft->fco', np.conj(gain_reference), target_spectrum, weights)
+                    # 同じ波形の左右チャンネルや無音の帯域でも、信号強度に応じた正則化で係数を確定する
+                    regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
+                    filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
             # 推定した音色を参照へ適用し、音量の変化は再構成した波形への倍率として扱う
             estimated = np.einsum('ftc,fco->fto', reference_spectrum, filters)
             corrected = transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T
@@ -362,7 +369,8 @@ class ReferenceFilter:
                 weights = 1 / np.sqrt(np.maximum(error, error_floor))
                 numerator = uniform_filter1d(np.sum(cross * weights, axis=(0, 1)), size=3)
                 denominator = uniform_filter1d(np.sum(power * weights, axis=(0, 1)), size=3)
-                gains = np.clip(numerator / np.maximum(denominator, 1e-12), 0, 3)
+                # 実際の音量は音色係数との積で決まるため、倍率の上限を固定せず非負の推定値を使う
+                gains = np.maximum(numerator / np.maximum(denominator, 1e-12), 0)
             envelope = np.interp(np.arange(len(target)) / sample_rate, transform.t(len(target)), gains)
         # 音色補正で範囲の外へにじんだ成分を除き、対応を確認した場所だけを減算対象に保つ
         corrected *= envelope[:, None]
