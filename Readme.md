@@ -89,6 +89,21 @@ Big Beta 7 と組み合わせる場合は、ステレオのまま分離器へ渡
 
 データの生成と評価に使うコードは `evaluation/` に置き、配布パッケージから分離しています。
 
+## 映像からの対応確認
+
+同じ画角の映像を抜粋した入力では、代表フレームを比較して参照内の位置を調べられます。  
+次の例では FFmpeg で画像と表示時刻を取り出し、連続する複数フレームの一致を JSON に保存します。  
+画像が混ざるワイプや単調な静止画には未対応の観測も残るため、結果に含まれる範囲は、最初と最後に対応を確認できた時刻として扱ってください。
+
+```bash
+ffmpeg -skip_frame nokey -i reference.mkv -map 0:v:0 -an -sn -vf scale=64:36:flags=area,showinfo -fps_mode passthrough -pix_fmt gray -f rawvideo reference.gray 2> reference.log
+ffmpeg -skip_frame nokey -i input.mkv -map 0:v:0 -an -sn -vf scale=64:36:flags=area,showinfo -fps_mode passthrough -pix_fmt gray -f rawvideo input.gray 2> input.log
+uv run python -m evaluation.video --reference-prefix reference --input-prefix input --output correspondence.json
+```
+
+これは音声の位置合わせを検証するための補助処理です。  
+映像の対応を音声へ使う際は、その近くで波形を精密に合わせ、映像と音声の切り替わりが一致するかも確認する必要があります。
+
 ## Development
 
 ```bash
