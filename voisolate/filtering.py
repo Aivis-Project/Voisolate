@@ -302,6 +302,52 @@ class ReferenceFilter:
         return ReferenceEstimate(prediction, improvement, energy_ratio, ranges)
 
     @staticmethod
+    def has_overlapping_positions(target: Audio, reference: Audio, channels: int, sample_rate: int) -> bool:
+        """
+        確認済みの複数の参照位置が、同じ時刻に混ざっているかを別サンプルで検証する。
+
+        Args:
+            target (Audio): 入力窓の波形
+            reference (Audio): 参照位置ごとの波形をチャンネル方向へ並べた配列
+            channels (int): 参照位置1つのチャンネル数
+            sample_rate (int): 両波形のサンプルレート
+
+        Returns:
+            bool: 短区間の過半数で、複数位置の併用が単独の参照より明瞭に一致するか
+        """
+
+        improvements: list[float] = []
+        block_length = max(1, round(sample_rate * 0.25))
+        for first in range(0, len(target), block_length):
+            stop = min(len(target), first + block_length)
+            original = target[first:stop].astype(np.float64)
+            aligned = reference[first:stop].astype(np.float64)
+            # 係数を5msごとの交互の区間で求め、残りのサンプルで単独と併用の予測を比較する
+            training = (np.arange(len(original)) // max(1, round(sample_rate * 0.005))) % 2 == 0
+            # 比較用のサンプルを取れない末尾と、無音の区間は判定対象から外す
+            if np.count_nonzero(~training) == 0 or np.count_nonzero(original) == 0:
+                continue
+            errors: list[float] = []
+            # 各位置だけで説明できる残差と全位置で説明できる残差を、同じチャンネル変換で測る
+            for matrix in [
+                *(aligned[:, index : index + channels] for index in range(0, aligned.shape[1], channels)),
+                aligned,
+            ]:
+                covariance = matrix[training].T @ matrix[training]
+                ridge = max(float(np.trace(covariance)) * 1e-5, 1e-12)
+                mapping = np.linalg.solve(
+                    covariance + np.eye(matrix.shape[1]) * ridge, matrix[training].T @ original[training]
+                )
+                residual = original[~training] - matrix[~training] @ mapping
+                errors.append(float(np.sum(residual**2)))
+            improvements.append(1 - errors[-1] / max(min(errors[:-1]), 1e-20))
+        # 参照位置の確定と同じ0.2の二乗を改善率の基準にし、単独では残るエネルギーの4%以上の減少を求める
+        ## 孤立した時刻変更の境界だけでも一時的に改善するため、短区間の過半数で一致する場合に併用する
+        return (
+            len(improvements) > 0 and int(np.count_nonzero(np.asarray(improvements) > 0.2**2)) > len(improvements) / 2
+        )
+
+    @staticmethod
     def refine(target: Audio, prediction: Audio, sample_rate: int) -> Audio:
         """
         対応を確認済みの参照成分について、音色の違いと短い音量変化を補正する。
@@ -311,7 +357,7 @@ class ReferenceFilter:
 
         Args:
             target (Audio): 入力窓の波形
-            prediction (Audio): 対応を確認した範囲だけに減算成分を持つ波形
+            prediction (Audio): 対応を確認した参照波形 (参照位置ごとのチャンネルを連結可能)
             sample_rate (int): 両波形のサンプルレート
 
         Returns:
@@ -328,7 +374,7 @@ class ReferenceFilter:
         reference = prediction.astype(np.float64)
         reference_spectrum = transform.stft(reference.T).transpose(1, 2, 0)
         target_spectrum = transform.stft(target.T).transpose(1, 2, 0)
-        channels = target.shape[1]
+        channels = reference.shape[1]
         # 最初に全帯域で共通するチャンネル関係を求め、極性や大まかな音量差を合わせる
         ## 音量を一定としたまま音色を推定し始めると、フェードによる差まで音色に取り込んでしまう
         covariance = reference.T @ reference

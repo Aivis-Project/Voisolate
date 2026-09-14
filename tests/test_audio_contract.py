@@ -284,6 +284,37 @@ def test_scene_time_adjustment_keeps_the_same_reference(tmp_path: Path) -> None:
         assert 10 * np.log10(ratio) < -25
 
 
+def test_simultaneous_source_positions_preserve_foreground(tmp_path: Path) -> None:
+    """異なる遅延の参照が同時に混ざる場合は、片方を選び直すだけでなく両方を減算する。"""
+
+    sample_rate = 16000
+    frames = sample_rate * 16
+    generator = np.random.default_rng(28063)
+    reference = generator.normal(0, 0.12, (sample_rate * 24, 2)).astype(np.float32)
+    first = sample_rate * 3
+    second = first + round(sample_rate * 0.081)
+    primary = reference[first : first + frames]
+    delayed = reference[second : second + frames]
+    gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
+    background = (primary * gain + delayed * (1.1 - gain)).astype(np.float32)
+    foreground = generator.normal(0, 0.01, background.shape).astype(np.float32)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(background + foreground, sample_rate)
+    assert result.audio is not None
+    # 両位置の波形が同時に必要な前半と後半を測り、音量が入れ替わる中央の推定窓は分ける
+    for start, stop in ((sample_rate, sample_rate * 5), (sample_rate * 11, sample_rate * 15)):
+        error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
+        ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
+        assert 10 * np.log10(ratio) < -30
+        foreground_gain = np.sum(result.audio[start:stop] * foreground[start:stop]) / np.sum(
+            foreground[start:stop] ** 2
+        )
+        assert abs(20 * np.log10(foreground_gain)) < 0.2
+    assert any(len(region.alternatives) > 0 for region in result.regions)
+
+
 def test_scene_time_stretch_uses_positions_across_the_scene(tmp_path: Path) -> None:
     """短区間で測った速度に微小な誤差があっても、前後の参照位置からシーン全体を合わせる。"""
 

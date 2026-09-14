@@ -689,7 +689,15 @@ class TimelineAlignment:
         return scenes
 
     @staticmethod
-    def sample(scene: MatchedScene, references: list[AudioSource], first: int, stop: int, sample_rate: int) -> Audio:
+    def sample(
+        scene: MatchedScene,
+        references: list[AudioSource],
+        first: int,
+        stop: int,
+        sample_rate: int,
+        *,
+        should_separate_positions: bool = False,
+    ) -> Audio:
         """
         確定したシーンの時間対応から、減算に使う参照の連続波形を取り出す。
 
@@ -699,12 +707,32 @@ class TimelineAlignment:
             first (int): 入力上の開始サンプル (シーン外の前後余白も指定可能)
             stop (int): 入力上の終了サンプル
             sample_rate (int): 入力のサンプルレート
+            should_separate_positions (bool): シーン内で確認した各位置を別チャンネルの参照として取り出すか
 
         Returns:
-            Audio: 時刻調整を短いクロスフェードで接続した参照波形 (シーン外は0)
+            Audio: 接続した参照波形、または各位置をチャンネル方向へ並べた参照波形 (シーン外は0)
         """
 
         channels = references[scene.matches[0].reference_index].channels
+        # 同じシーンの異なる位置が同時に混ざる場合に備え、確認済みの位置を合成せずに取り出す
+        if should_separate_positions is True:
+            positions = dict.fromkeys(
+                (match.reference_index, match.offset_seconds, match.rate_ratio) for match in scene.matches
+            )
+            parts: list[Audio] = []
+            start, last = max(first, scene.start_sample), min(stop, scene.stop_sample)
+            for reference_index, offset, ratio in positions:
+                part = np.zeros((stop - first, channels), dtype=np.float32)
+                if last > start:
+                    part[start - first : last - first] = WaveformAlignment.sample(
+                        references[reference_index],
+                        offset + start / sample_rate * ratio,
+                        last - start,
+                        sample_rate,
+                        ratio,
+                    )
+                parts.append(part)
+            return np.concatenate(parts, axis=1)
         output = np.zeros((stop - first, channels), dtype=np.float32)
         half_fade = max(1, round(sample_rate * 0.005))
         for match in scene.matches:

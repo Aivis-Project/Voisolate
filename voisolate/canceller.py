@@ -21,7 +21,7 @@ from voisolate.matching import ReferenceIndex
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.6'
+ALGORITHM_REVISION = '2026-09-15.7'
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +362,10 @@ class Canceller:
             weights = np.zeros(window_length, dtype=np.float32)
             match_input_energy = np.zeros(len(scene.matches), dtype=np.float64)
             match_removed_energy = np.zeros(len(scene.matches), dtype=np.float64)
+            reference_positions = dict.fromkeys(
+                (match.reference_index, match.offset_seconds, match.rate_ratio) for match in scene.matches
+            )
+            overlapping_ranges: list[tuple[int, int]] = []
             for first in range(scene.start_sample, scene.stop_sample, hop_length):
                 stop = min(scene.stop_sample, first + window_length)
                 target = source.read(first, stop)
@@ -384,6 +388,20 @@ class Canceller:
                         max(self.filter_taps * 4, round(source.sample_rate * 0.1)),
                         np.ones(len(target), dtype=np.float32),
                     )
+                if len(reference_positions) > 1:
+                    # 位置の切り替えと同時混在を区別し、両方が必要な窓では全参照チャンネルを一緒に推定する
+                    ## 参照位置ごとの独立した音量調整は別の声へ追従しやすいため、音量の変化は共通の倍率で表す
+                    separate = TimelineAlignment.sample(
+                        scene, self._references, first, stop, source.sample_rate, should_separate_positions=True
+                    )
+                    if (
+                        ReferenceFilter.has_overlapping_positions(
+                            target, separate, aligned.shape[1], source.sample_rate
+                        )
+                        is True
+                    ):
+                        prediction = separate
+                        overlapping_ranges.append((first, stop))
                 prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
                 # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
                 weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
@@ -439,6 +457,20 @@ class Canceller:
                         reference_start_seconds=match.offset_seconds
                         + match.start_sample / source.sample_rate * match.rate_ratio,
                         rate_ratio=match.rate_ratio,
+                        alternatives=tuple(
+                            ReferenceMatch(
+                                str(self._references[reference_index].path),
+                                offset + match.start_sample / source.sample_rate * ratio,
+                                ratio,
+                            )
+                            for reference_index, offset, ratio in reference_positions
+                            if (reference_index, offset, ratio)
+                            != (match.reference_index, match.offset_seconds, match.rate_ratio)
+                            and any(
+                                first < match.stop_sample and stop > match.start_sample
+                                for first, stop in overlapping_ranges
+                            )
+                        ),
                         estimated_reference_energy_ratio=(
                             float(match_removed_energy[match_index] / match_input_energy[match_index])
                             if match_input_energy[match_index] > 0
