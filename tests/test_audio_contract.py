@@ -315,6 +315,38 @@ def test_simultaneous_source_positions_preserve_foreground(tmp_path: Path) -> No
     assert any(len(region.alternatives) > 0 for region in result.regions)
 
 
+def test_overlapping_surround_reference_preserves_foreground(tmp_path: Path) -> None:
+    """多チャンネルの参照を複数位置で併用しても、残す音を音色補正へ取り込まずに保つ。"""
+
+    sample_rate = 16000
+    frames = sample_rate * 16
+    generator = np.random.default_rng(483727)
+    reference = generator.normal(0, 0.12, (sample_rate * 24, 6)).astype(np.float32)
+    mapping = generator.uniform(0.1, 1, (6, 2)) / 6
+    first = sample_rate * 3
+    second = first + round(sample_rate * 0.081)
+    gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
+    background = (
+        (reference[first : first + frames] * gain + reference[second : second + frames] * (1.1 - gain)) @ mapping
+    ).astype(np.float32)
+    foreground = generator.normal(0, 0.003, background.shape).astype(np.float32)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(background + foreground, sample_rate)
+    assert result.audio is not None
+    # 参照側だけが6チャンネルの条件で、減算量と独立した主声の振幅を別々に測る
+    for start, stop in ((sample_rate, sample_rate * 5), (sample_rate * 11, sample_rate * 15)):
+        error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
+        ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
+        foreground_gain = np.sum(result.audio[start:stop] * foreground[start:stop]) / np.sum(
+            foreground[start:stop] ** 2
+        )
+        assert 10 * np.log10(ratio) < -30
+        assert abs(20 * np.log10(foreground_gain)) < 0.2
+    assert any(len(region.alternatives) > 0 for region in result.regions)
+
+
 def test_loud_foreground_keeps_both_source_positions(tmp_path: Path) -> None:
     """大きな別音が重なる区間でも、前後で混在を確認した両方の参照を保って減算する。"""
 

@@ -21,7 +21,7 @@ from voisolate.matching import ReferenceIndex
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.8'
+ALGORITHM_REVISION = '2026-09-15.9'
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,7 +390,9 @@ class Canceller:
                     )
                 # 併用時は参照位置ごとの元チャンネルから推定する
                 ## 各位置の独立した音量調整は別の声へ追従しやすいため、全体に共通の倍率で表す
-                prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
+                prediction = ReferenceFilter.refine(
+                    target, prediction, source.sample_rate, has_overlapping_positions=scene.has_overlapping_positions
+                )
                 # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
                 weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
                 if first == scene.start_sample:

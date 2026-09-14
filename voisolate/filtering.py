@@ -348,7 +348,7 @@ class ReferenceFilter:
         )
 
     @staticmethod
-    def refine(target: Audio, prediction: Audio, sample_rate: int) -> Audio:
+    def refine(target: Audio, prediction: Audio, sample_rate: int, *, has_overlapping_positions: bool = False) -> Audio:
         """
         対応を確認済みの参照成分について、音色の違いと短い音量変化を補正する。
 
@@ -359,6 +359,7 @@ class ReferenceFilter:
             target (Audio): 入力窓の波形
             prediction (Audio): 対応を確認した参照波形 (参照位置ごとのチャンネルを連結可能)
             sample_rate (int): 両波形のサンプルレート
+            has_overlapping_positions (bool): 複数の参照位置のチャンネルを同時に使うか
 
         Returns:
             Audio: 音色と音量を補正した減算成分 (対応範囲の外は0)
@@ -381,6 +382,14 @@ class ReferenceFilter:
         regularization = max(float(np.trace(covariance)) * 1e-5, 1e-12)
         mapping = np.linalg.solve(covariance + np.eye(channels) * regularization, reference.T @ target)
         filters = np.tile(mapping, (reference_spectrum.shape[0], 1, 1)).astype(np.complex128)
+        # 参照位置を増やした場合は音色の自由度を絞り、各帯域で偶然一致する別の声を残す
+        ## 遅延は整列済みなので、音色の補正は中心の前後128サンプル相当 (48kHz) へ滑らかに絞る
+        filter_window = None
+        if has_overlapping_positions is True:
+            support = max(3, round(sample_rate * 256 / 48000))
+            positions = np.arange(window_length)
+            distance = np.minimum(positions, window_length - positions)
+            filter_window = np.where(distance < support / 2, 0.5 + 0.5 * np.cos(2 * np.pi * distance / support), 0)
         envelope = np.ones(len(target), dtype=np.float64)
         corrected = reference
         for iteration in range(5):
@@ -399,6 +408,10 @@ class ReferenceFilter:
                     # 同じ波形の左右チャンネルや無音の帯域でも、信号強度に応じた正則化で係数を確定する
                     regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
                     filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
+                    # インパルス応答の中心に窓を掛け、周波数ごとの推定を短い音色補正へ戻す
+                    if filter_window is not None:
+                        response = np.fft.irfft(filters, n=window_length, axis=0)
+                        filters = np.fft.rfft(response * filter_window[:, None, None], n=window_length, axis=0)
             # 推定した音色を参照へ適用し、音量の変化は再構成した波形への倍率として扱う
             estimated = np.einsum('ftc,fco->fto', reference_spectrum, filters)
             corrected = transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T
