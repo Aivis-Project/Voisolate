@@ -22,7 +22,7 @@ from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.13'
+ALGORITHM_REVISION = '2026-09-15.14'
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,8 +396,8 @@ class Canceller:
                 else:
                     prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
                 # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
-                ## 混在はシーン全体で確認済みなので、大きな主声が重なっても参照位置の候補は保つ
-                if scene.has_overlapping_positions is True:
+                ## 対応を確認した位置は主声の大きさにかかわらず保持し、参照ごとの寄与を推定する
+                if len(reference_positions) > 1:
                     separate = TimelineAlignment.sample(
                         scene,
                         self._references,
@@ -479,7 +479,6 @@ class Canceller:
                             for reference_index, offset, ratio in reference_positions
                             if (reference_index, offset, ratio)
                             != (match.reference_index, match.offset_seconds, match.rate_ratio)
-                            and scene.has_overlapping_positions is True
                         ),
                         estimated_reference_energy_ratio=(
                             float(match_removed_energy[match_index] / match_input_energy[match_index])

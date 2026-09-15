@@ -394,8 +394,9 @@ def test_overlapping_reference_channels_preserve_foreground(
     assert any(len(region.alternatives) > 0 for region in result.regions)
 
 
-def test_loud_foreground_keeps_both_source_positions(tmp_path: Path) -> None:
-    """大きな別音が重なる区間でも、前後で混在を確認した両方の参照を保って減算する。"""
+@pytest.mark.parametrize('is_local_overlap', [False, True])
+def test_loud_foreground_keeps_both_source_positions(tmp_path: Path, is_local_overlap: bool) -> None:
+    """強い主声が重なっても、同じ場面で確認した両方の参照位置を保って減算する。"""
 
     sample_rate = 16000
     frames = sample_rate * 20
@@ -406,13 +407,20 @@ def test_loud_foreground_keeps_both_source_positions(tmp_path: Path) -> None:
     )
     first = sample_rate * 2
     second = first + round(sample_rate * 0.089)
-    gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
-    background = (reference[first : first + frames] * gain + reference[second : second + frames] * (1.1 - gain)).astype(
+    # 重なりが続く条件に加え、主声が両位置の重なる唯一の区間を覆う条件を作る
+    if is_local_overlap is True:
+        gain = np.repeat([1.0, 0.8, 0.0, 0.0], sample_rate * 5)[:, None]
+        other = np.repeat([0.0, 0.3, 1.0, 1.0], sample_rate * 5)[:, None]
+    else:
+        gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
+        other = 1.1 - gain
+    background = (reference[first : first + frames] * gain + reference[second : second + frames] * other).astype(
         np.float32
     )
     foreground = np.zeros_like(background)
     # 大きな別音で参照の相対的な一致度だけを下げ、位置の混在そのものは保つ
-    foreground[sample_rate * 3 : sample_rate * 8] = np.asarray(
+    foreground_start = 5 if is_local_overlap is True else 3
+    foreground[sample_rate * foreground_start : sample_rate * (foreground_start + 5)] = np.asarray(
         signal.sosfilt(
             signal.butter(4, [3500, 6500], fs=sample_rate, btype='bandpass', output='sos'),
             generator.normal(0, 0.5, (sample_rate * 5, 2)),
@@ -425,7 +433,7 @@ def test_loud_foreground_keeps_both_source_positions(tmp_path: Path) -> None:
     with Canceller([path]) as canceller:
         result = canceller.cancel(background + foreground, sample_rate)
     assert result.audio is not None
-    selection = slice(sample_rate * 4, sample_rate * 7)
+    selection = slice(sample_rate * (foreground_start + 1), sample_rate * (foreground_start + 4))
     error = result.audio[selection].astype(np.float64) - foreground[selection]
     # 参照の帯域で残留を測り、大きな別音の帯域に生じた推定誤差とは分けて検出する
     error_band = np.asarray(signal.sosfilt(coefficients, error, axis=0), dtype=np.float64)
