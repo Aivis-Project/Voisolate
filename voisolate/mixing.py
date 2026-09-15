@@ -1,5 +1,6 @@
 """参照のチャンネルの混ざり方と、位置ごとの音量変化を推定する。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 
 import numpy as np
@@ -17,14 +18,15 @@ class ReferenceMixing:
     """
 
     @staticmethod
-    def fit(target: Audio, references: list[Audio], sample_rate: int) -> Audio:
+    def fit(target: Audio, references: list[Audio], sample_rate: int, *, is_aggressive: bool = False) -> Audio:
         """
-        参照ごとに音量を変えながら、全参照から各出力チャンネルへの音色を推定する。
+        周波数成分ごとに、各参照の音色と時間変化する音量を推定する。
 
         Args:
             target (Audio): サンプルとチャンネルの2次元配列で表した入力波形
             references (list[Audio]): 入力と同じ長さへ整列した参照群 (チャンネル数は参照ごとに異なってよい)
             sample_rate (int): 全波形に共通するサンプルレート
+            is_aggressive (bool): 短い音量変化と広い音色差への追従を優先するか
 
         Returns:
             Audio: 全参照から推定した減算成分 (全参照が0のサンプルは0)
@@ -32,6 +34,77 @@ class ReferenceMixing:
 
         if len(references) == 0 or any(len(reference) != len(target) for reference in references):
             raise ValueError('At least one aligned reference with the same length as the target is required.')
+        # 入力と参照を同じ相補成分に分け、低音と高音で異なる混合比を別々に推定する
+        ## 各成分の和を元波形へ一致させ、分割前の音量と位相を保つ
+        target_bands = ReferenceMixing._split_bands(target, sample_rate)
+        reference_bands = [ReferenceMixing._split_bands(reference, sample_rate) for reference in references]
+
+        def fit_band(index: int) -> Audio:
+            """
+            同じ周波数成分に属する全参照をまとめて推定する。
+
+            Args:
+                index (int): 低い周波数から並べた成分の位置
+
+            Returns:
+                Audio: 指定した周波数成分の減算波形
+            """
+
+            return ReferenceMixing._fit_band(
+                target_bands[index], [bands[index] for bands in reference_bands], sample_rate, is_aggressive
+            )
+
+        # 成分間に依存がない計算だけを並行し、加算の順番は常に周波数順へ固定する
+        result = np.zeros_like(target)
+        with ThreadPoolExecutor(max_workers=len(target_bands)) as executor:
+            for prediction in executor.map(fit_band, range(len(target_bands))):
+                result += prediction
+        # 参照の適用範囲の外に伸びたフィルターの裾を0へ戻す
+        has_reference = np.any(np.concatenate(references, axis=1) != 0, axis=1)
+        result[~has_reference] = 0
+        return result
+
+    @staticmethod
+    def _split_bands(audio: Audio, sample_rate: int) -> list[Audio]:
+        """
+        和が元波形になる、約1オクターブ幅の周波数成分へ分割する。
+
+        Args:
+            audio (Audio): 分割する波形
+            sample_rate (int): 波形のサンプルレート
+
+        Returns:
+            list[Audio]: 低い周波数から並べた相補成分
+        """
+
+        previous = np.zeros_like(audio, dtype=np.float64)
+        bands: list[Audio] = []
+        # 低域通過フィルターの差を使い、最後の成分へ残りの全周波数を含める
+        for cutoff in (125, 250, 500, 1000, 2000, 4000, 8000):
+            if cutoff >= sample_rate / 2:
+                break
+            coefficients = signal.butter(4, cutoff, btype='lowpass', fs=sample_rate, output='sos')
+            current = signal.sosfiltfilt(coefficients, audio, axis=0)
+            bands.append((current - previous).astype(np.float32))
+            previous = current
+        bands.append((audio - previous).astype(np.float32))
+        return bands
+
+    @staticmethod
+    def _fit_band(target: Audio, references: list[Audio], sample_rate: int, is_aggressive: bool) -> Audio:
+        """
+        1つの周波数成分内で、全参照から各出力への音色と音量を求める。
+
+        Args:
+            target (Audio): 入力の周波数成分
+            references (list[Audio]): 入力と同じ方法で分割した参照群
+            sample_rate (int): 全波形に共通するサンプルレート
+            is_aggressive (bool): 音色の時間幅を制限せず、短い間隔で音量を推定するか
+
+        Returns:
+            Audio: この周波数成分から推定した減算波形
+        """
+
         # 時間・周波数への分割と再構成は、通常の音色補正と同じ SciPy の処理を使う
         window_length = round(sample_rate * 2048 / 48000)
         hop_length = round(sample_rate * 512 / 48000)
@@ -49,7 +122,7 @@ class ReferenceMixing:
         regularization = max(float(np.trace(covariance)) * 1e-5, 1e-12)
         mapping = np.linalg.solve(covariance + np.eye(channels) * regularization, reference.T @ target)
         filters = np.tile(mapping, (target_spectrum.shape[0], 1, 1)).astype(np.complex128)
-        # 遅延は整列済みなので、音色補正を中心の前後128サンプル相当 (48kHz) へ絞る
+        # 遅延は整列済みなので、通常モードの音色補正を中心の前後128サンプル相当 (48kHz) へ絞る
         ## 各帯域の係数が偶然一致する別の声へ追従するのを抑え、参照側の短い音色差を表す
         support = max(3, round(sample_rate * 256 / 48000))
         positions = np.arange(window_length)
@@ -74,9 +147,10 @@ class ReferenceMixing:
                     cross = np.einsum('ftc,fto,ft->fco', np.conj(gain_reference), target_spectrum, weights)
                     regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
                     filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
-                    # 更新のたびに短いインパルス応答へ戻し、その係数で次の残差を評価する
-                    response = np.fft.irfft(filters, n=window_length, axis=0)
-                    filters = np.fft.rfft(response * taper[:, None, None], n=window_length, axis=0)
+                    # 通常モードは更新のたびに短いインパルス応答へ戻し、その係数で次の残差を評価する
+                    if is_aggressive is False:
+                        response = np.fft.irfft(filters, n=window_length, axis=0)
+                        filters = np.fft.rfft(response * taper[:, None, None], n=window_length, axis=0)
 
             # 音色を反映した波形を参照ごとに作り直し、音量だけを別々に更新できる形へ戻す
             corrected = []
@@ -101,8 +175,11 @@ class ReferenceMixing:
                     np.einsum('cfti,cftj,cft->tij', np.conj(corrected_spectrum), corrected_spectrum, weights)
                 )
                 cross = np.real(np.einsum('cfti,cft,cft->ti', np.conj(corrected_spectrum), target_channels, weights))
-                covariance = uniform_filter1d(covariance, size=3, axis=0)
-                cross = uniform_filter1d(cross, size=3, axis=0)
+                # 狭い帯域では別の声との偶然の一致が増えるため、通常は約139msを観測する
+                ## 強力モードは約32msへ短くし、残す声への影響を許容して速い変化にも追従する
+                gain_frames = 3 if is_aggressive is True else 13
+                covariance = uniform_filter1d(covariance, size=gain_frames, axis=0)
+                cross = uniform_filter1d(cross, size=gain_frames, axis=0)
                 # 他の参照が説明する量を引いてから1本ずつ更新し、全参照の合計が入力へ合う音量を求める
                 ## 音量は非負に保ち、極性の違いは窓全体で推定した音色係数に持たせる
                 for _ in range(3):

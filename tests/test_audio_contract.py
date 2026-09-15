@@ -16,7 +16,23 @@ from voisolate.__main__ import app
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
+from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import AlignmentAnchor, TimelineAlignment
+
+
+@pytest.mark.parametrize('is_aggressive', [False, True])
+def test_band_mixing_keeps_samples_without_reference(is_aggressive: bool) -> None:
+    """帯域分割の裾が参照の無音部分へ伸びても、その場所の声を減算しない。"""
+
+    sample_rate = 16000
+    generator = np.random.default_rng(41)
+    reference = generator.normal(0, 0.1, (sample_rate, 2)).astype(np.float32)
+    reference[6000:10000] = 0
+    target = reference + generator.normal(0, 0.02, reference.shape).astype(np.float32)
+    prediction = ReferenceMixing.fit(target, [reference], sample_rate, is_aggressive=is_aggressive)
+    np.testing.assert_array_equal(prediction[6000:10000], 0)
+    assert np.all(np.isfinite(prediction))
+    assert float(np.mean(prediction[:5000] ** 2)) > 0.001
 
 
 @pytest.mark.parametrize('frames,channels', [(1, 1), (240001, 2), (480137, 6)])
