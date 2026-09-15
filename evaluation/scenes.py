@@ -342,9 +342,7 @@ class SceneBuilder:
                             'directory': str(directory),
                         }
                         scenes.append(record)
-                        requests.append(
-                            {'input': str(directory / 'input.wav'), 'output': str(directory / 'bb7.wav')}
-                        )
+                        requests.append({'input': str(directory / 'input.wav'), 'output': str(directory / 'bb7.wav')})
                         if condition == 'musdb':
                             requests.append(
                                 {
