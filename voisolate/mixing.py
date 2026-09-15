@@ -139,12 +139,14 @@ class ReferenceMixing:
                     ).T
                 ).transpose(1, 2, 0)
                 for _ in range(3):
-                    estimated = np.einsum('ftc,fco->fto', gain_reference, filters)
+                    estimated = gain_reference @ filters
                     error = np.sum(np.abs(target_spectrum - estimated) ** 2, axis=-1)
                     error_floor = np.maximum(np.median(error, axis=1, keepdims=True) * 0.01, 1e-14)
                     weights = 1 / np.sqrt(np.maximum(error, error_floor))
-                    covariance = np.einsum('ftc,ftd,ft->fcd', np.conj(gain_reference), gain_reference, weights)
-                    cross = np.einsum('ftc,fto,ft->fco', np.conj(gain_reference), target_spectrum, weights)
+                    # 周波数ごとの行列積にまとめ、多チャンネル参照の積和を効率よく計算する
+                    reference_transposed = np.conj(gain_reference).transpose(0, 2, 1)
+                    covariance = reference_transposed @ (gain_reference * weights[:, :, None])
+                    cross = reference_transposed @ (target_spectrum * weights[:, :, None])
                     regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
                     filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
                     # 通常モードは更新のたびに短いインパルス応答へ戻し、その係数で次の残差を評価する
@@ -156,7 +158,7 @@ class ReferenceMixing:
             corrected = []
             for index, spectrum in enumerate(spectra):
                 group_filters = filters[:, channel_boundaries[index] : channel_boundaries[index + 1]]
-                estimated = np.einsum('ftc,fco->fto', spectrum, group_filters)
+                estimated = spectrum @ group_filters
                 corrected.append(transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T)
             corrected_spectrum = np.stack([transform.stft(group.T) for group in corrected], axis=-1)
             gains = np.stack(
