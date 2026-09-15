@@ -22,7 +22,7 @@ from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.12'
+ALGORITHM_REVISION = '2026-09-15.13'
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +72,7 @@ class CancellationResult:
     filter_taps: int = 64
     audio: Audio | None = None
     output_path: Path | None = None
+    is_aggressive: bool = False
 
     def metadata(self) -> dict[str, Any]:
         """
@@ -91,6 +92,7 @@ class CancellationResult:
             'elapsed_seconds': self.elapsed_seconds,
             'algorithm_revision': self.algorithm_revision,
             'filter_taps': self.filter_taps,
+            'is_aggressive': self.is_aggressive,
             'output_path': str(self.output_path) if self.output_path is not None else None,
             'regions': [asdict(region) for region in self.regions],
         }
@@ -101,7 +103,9 @@ class Canceller:
     同じ参照の検索用特徴を再利用し、複数の入力から対応する成分を減算する。
     """
 
-    def __init__(self, references: Sequence[str | Path] = (), *, filter_taps: int = 64) -> None:
+    def __init__(
+        self, references: Sequence[str | Path] = (), *, filter_taps: int = 64, is_aggressive: bool = False
+    ) -> None:
         """
         参照音声を開き、参照位置の配合を推定する区間長の基準を設定する。
 
@@ -111,6 +115,7 @@ class Canceller:
         Args:
             references (Sequence[str | Path]): 検索対象の参照ファイル (空なら入力をそのまま返す)
             filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数 (既定は64)
+            is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
         """
 
         if filter_taps < 1 or filter_taps > 4096:
@@ -126,6 +131,8 @@ class Canceller:
         self._index: ReferenceIndex | None = None
         # 参照の前後余白と、複数位置の配合を推定する最小区間の基準を保持する
         self.filter_taps = filter_taps
+        # _process() で使う推定方法と、処理結果に記録する動作モードを保持する
+        self.is_aggressive = is_aggressive
         # close() 後の呼び出しでは、参照を再利用する前にエラーを返す
         self._is_closed = False
 
@@ -380,9 +387,12 @@ class Canceller:
                 ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
                 prediction = aligned[left_context : left_context + len(target)]
                 # チャンネル数が異なる参照は、全チャンネルを使って音色と音量を一緒に推定する
-                ## 音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
-                if prediction.shape[1] != target.shape[1]:
-                    prediction = ReferenceMixing.fit(target, [prediction], source.sample_rate)
+                ## 通常モードでは音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
+                ## 強力モードでは同じチャンネル数の単一参照も帯域ごとに推定する
+                if prediction.shape[1] != target.shape[1] or self.is_aggressive is True:
+                    prediction = ReferenceMixing.fit(
+                        target, [prediction], source.sample_rate, is_aggressive=self.is_aggressive
+                    )
                 else:
                     prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
                 # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
@@ -401,6 +411,7 @@ class Canceller:
                         target,
                         [separate[:, index : index + channels] for index in range(0, separate.shape[1], channels)],
                         source.sample_rate,
+                        is_aggressive=self.is_aggressive,
                     )
                     prediction = ReferenceMixing.blend(
                         target, prediction, multiple, source.sample_rate, self.filter_taps
@@ -493,11 +504,17 @@ class Canceller:
             time.perf_counter() - started_at,
             regions,
             filter_taps=self.filter_taps,
+            is_aggressive=self.is_aggressive,
         )
 
 
 def cancel(
-    audio: Audio, sample_rate: int, references: Sequence[str | Path] = (), *, filter_taps: int = 64
+    audio: Audio,
+    sample_rate: int,
+    references: Sequence[str | Path] = (),
+    *,
+    filter_taps: int = 64,
+    is_aggressive: bool = False,
 ) -> CancellationResult:
     """
     NumPy 波形を1回だけ処理し、参照ファイルを閉じて結果を返す。
@@ -507,12 +524,13 @@ def cancel(
         sample_rate (int): 入力のサンプルレート
         references (Sequence[str | Path]): 参照ファイルの一覧
         filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
+        is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
 
     Returns:
         CancellationResult: 出力波形と処理情報
     """
 
-    with Canceller(references, filter_taps=filter_taps) as canceller:
+    with Canceller(references, filter_taps=filter_taps, is_aggressive=is_aggressive) as canceller:
         return canceller.cancel(audio, sample_rate)
 
 
@@ -523,6 +541,7 @@ def cancel_file(
     *,
     overwrite: bool = False,
     filter_taps: int = 64,
+    is_aggressive: bool = False,
 ) -> CancellationResult:
     """
     音声ファイルを1回だけ処理し、float32 WAV と処理情報を返す。
@@ -533,10 +552,11 @@ def cancel_file(
         references (Sequence[str | Path]): 参照ファイルの一覧
         overwrite (bool): 既存の出力ファイルを置き換えるか
         filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
+        is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
 
     Returns:
         CancellationResult: 保存先と処理情報
     """
 
-    with Canceller(references, filter_taps=filter_taps) as canceller:
+    with Canceller(references, filter_taps=filter_taps, is_aggressive=is_aggressive) as canceller:
         return canceller.cancel_file(input_path, output_path, overwrite=overwrite)

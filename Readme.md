@@ -26,11 +26,18 @@ voisolate input.wav output.wav --reference music.wav --report result.json
 
 # 複数の楽曲や別版も、ファイルごとに参照へ追加できます
 voisolate input.m4a output.wav -r track-a.wav -r track-b.wav -r track-a-another-version.wav
+
+# 残す声への影響を許容し、参照音の除去を優先する場合
+voisolate input.wav output-aggressive.wav -r music.wav --aggressive
 ```
 
 参照が確認できた区間だけを減算し、結果の JSON に対応する参照と時刻、適用または見送りの理由を保存します。  
 既存の出力を置き換える場合は `--overwrite` を指定してください。  
 入力や参照と同じファイルへの出力はエラーになります。
+
+`--aggressive` は、帯域ごとの短い音量変化や音色差にも追従する強力モードです。  
+参照音の除去を優先するため、重なった発話の一部や息、声質も変わる場合があります。  
+通常モードの出力と聴き比べて選んでください。
 
 参照には、入力で使われたものと同じ録音を指定してください。  
 残したい声まで同じ録音として参照に含まれる場合、その声も減算されます。  
@@ -52,6 +59,9 @@ from voisolate import cancel_file
 result = cancel_file('input.wav', 'output.wav', references=['music.wav'])
 print(result.sample_rate, result.frames, result.output_peak)
 ```
+
+強力モードは `cancel_file()` 、`cancel()` 、`Canceller()` の `is_aggressive=True` で指定できます。  
+動作モードは処理結果と `metadata()` の `is_aggressive` に記録されます。
 
 同じ参照で複数の入力を処理する場合は、`Canceller` を共有すると検索用の特徴を再利用できます。  
 `with` 文を抜けると、参照ファイルと一時デコードを解放します。

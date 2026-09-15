@@ -22,6 +22,9 @@ def main(
     report: Annotated[Path | None, typer.Option(help='対応区間と処理結果を保存する JSON')] = None,
     overwrite: Annotated[bool, typer.Option(help='既存の出力ファイルを置き換える')] = False,
     filter_taps: Annotated[int, typer.Option(help='参照位置の配合を推定する区間長の基準サンプル数 (通常は64)')] = 64,
+    is_aggressive: Annotated[
+        bool, typer.Option('--aggressive', help='残す声への影響を許容し、参照音の除去を優先する')
+    ] = False,
 ) -> None:
     """
     音声を減算処理し、保存先と適用件数を表示する。
@@ -33,6 +36,7 @@ def main(
         report (Path | None): 任意の処理情報の保存先
         overwrite (bool): 既存出力を置き換えるか
         filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
+        is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
     """
 
     try:
@@ -49,7 +53,7 @@ def main(
                 raise ValueError('処理情報の保存先には、入力・出力・参照音声とは別のパスを指定してください。')
             if report.exists() and overwrite is False:
                 raise FileExistsError(report)
-        with Canceller(reference or (), filter_taps=filter_taps) as canceller:
+        with Canceller(reference or (), filter_taps=filter_taps, is_aggressive=is_aggressive) as canceller:
             result = canceller.cancel_file(input_path, output_path, overwrite=overwrite)
         if report is not None:
             report.parent.mkdir(parents=True, exist_ok=True)
