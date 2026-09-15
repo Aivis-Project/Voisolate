@@ -207,13 +207,14 @@ class WaveformAlignment:
         return chunk[first : first + frames]
 
     @staticmethod
-    def correlate(target: Audio, reference: Audio) -> tuple[float, float]:
+    def correlate(target: Audio, reference: Audio, *, reference_channel: int | None = None) -> tuple[float, float]:
         """
         複数チャンネルの相関を調べ、最も明瞭な波形のずれを返す。
 
         Args:
             target (Audio): 短い入力波形
             reference (Audio): 検索の余白を含む参照波形
+            reference_channel (int | None): 位置の検証に用いる参照チャンネル (省略時は全チャンネルを比較)
 
         Returns:
             tuple[float, float]: 参照の先頭からの小数サンプル位置と、絶対値の正規化相関
@@ -221,8 +222,10 @@ class WaveformAlignment:
 
         best_position = 0.0
         best_score = 0.0
-        for reference_channel in range(reference.shape[1]):
-            reference_wave = reference[:, reference_channel].astype(np.float64)
+        # チャンネルごとに異なる時刻調整を調べる場合は、比較する参照チャンネルを固定する
+        reference_channels = range(reference.shape[1]) if reference_channel is None else (reference_channel,)
+        for channel in reference_channels:
+            reference_wave = reference[:, channel].astype(np.float64)
             prefix = np.pad(np.cumsum(reference_wave**2), (1, 0))
             energy = prefix[len(target) :] - prefix[: -len(target)]
             for target_channel in range(target.shape[1]):
@@ -248,7 +251,13 @@ class WaveformAlignment:
 
     @classmethod
     def refine(
-        cls, target: Audio, sample_rate: int, source: AudioSource, candidate: ReferenceCandidate
+        cls,
+        target: Audio,
+        sample_rate: int,
+        source: AudioSource,
+        candidate: ReferenceCandidate,
+        *,
+        reference_channel: int | None = None,
     ) -> Alignment | None:
         """
         候補の前後を波形で検証し、時間のずれが一貫する場合に採用する。
@@ -258,6 +267,7 @@ class WaveformAlignment:
             sample_rate (int): 入力のサンプルレート
             source (AudioSource): 候補の参照音声
             candidate (ReferenceCandidate): 帯域特徴で得た参照候補
+            reference_channel (int | None): 位置の検証に用いる参照チャンネル (省略時は全チャンネルを比較)
 
         Returns:
             Alignment | None: 確認できた時間対応 (一致が弱い場合は None)
@@ -283,7 +293,7 @@ class WaveformAlignment:
                 segment_length + margin * 2,
                 analysis_rate,
             )
-            position, score = cls.correlate(query, reference)
+            position, score = cls.correlate(query, reference, reference_channel=reference_channel)
             if score >= 0.06:
                 times.append((start + segment_length / 2) / analysis_rate)
                 offsets.append(candidate.start_seconds + (position - margin) / analysis_rate)
@@ -345,7 +355,9 @@ class WaveformAlignment:
                     sample_rate,
                     ratio,
                 )
-                position, score = cls.correlate(target[native_start : native_start + native_length], reference)
+                position, score = cls.correlate(
+                    target[native_start : native_start + native_length], reference, reference_channel=reference_channel
+                )
                 native_times.append((native_start + native_length / 2) / sample_rate)
                 corrections.append((position - native_margin) / sample_rate * ratio)
                 native_scores.append(score)
@@ -366,7 +378,9 @@ class WaveformAlignment:
             sample_rate,
             ratio,
         )
-        position, score = cls.correlate(target[target_start : target_start + native_length], reference)
+        position, score = cls.correlate(
+            target[target_start : target_start + native_length], reference, reference_channel=reference_channel
+        )
         if score < 0.06:
             return None
         offset += (position - native_margin) / sample_rate * ratio

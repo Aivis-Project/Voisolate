@@ -124,6 +124,30 @@ def test_cli_reports_unreadable_audio_without_a_traceback(tmp_path: Path) -> Non
     assert 'Traceback' not in result.output
 
 
+def test_multichannel_search_retains_quieter_channel_timing() -> None:
+    """異なる時刻のチャンネルを混ぜた入力で、弱い側の参照位置も確認できる。"""
+
+    sample_rate = 8000
+    generator = np.random.default_rng(510)
+    reference = generator.normal(0, 0.1, (sample_rate * 9, 4)).astype(np.float32)
+    first_position = round(1.25 * sample_rate)
+    second_position = round(1.30 * sample_rate)
+    frames = sample_rate * 5
+    # 強いチャンネルの相関が常に勝つ混合を作り、同時に含まれるもう一方の時刻も探す
+    mixture = (
+        reference[first_position : first_position + frames, 0] * 0.4
+        + reference[second_position : second_position + frames, 2]
+    )
+    target = np.column_stack([mixture, mixture]).astype(np.float32)
+    with AudioSource(target, sample_rate) as source, AudioSource(reference, sample_rate) as reference_source:
+        anchors = TimelineAlignment.collect(source, [reference_source], ReferenceIndex([reference_source]))
+    offsets = [
+        anchor.alignment.start_seconds - anchor.input_seconds * anchor.alignment.rate_ratio for anchor in anchors
+    ]
+    assert any(abs(offset - 1.25) < 1 / sample_rate for offset in offsets)
+    assert any(abs(offset - 1.30) < 1 / sample_rate for offset in offsets)
+
+
 def test_fractional_alignment_keeps_high_frequency_phase() -> None:
     """レート変換と小数サンプル整列を、解析式から作った高域の正解で検証する。"""
 

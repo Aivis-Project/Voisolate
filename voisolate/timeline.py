@@ -105,18 +105,28 @@ class TimelineAlignment:
                     candidates.insert(0, ReferenceCandidate(anchor.reference_index, expected, 1.0))
                 found: list[AlignmentAnchor] = []
                 for candidate in candidates:
-                    alignment = WaveformAlignment.refine(target, rate, references[candidate.reference_index], candidate)
-                    if alignment is None:
-                        continue
-                    # 同じ位置へ収束した検索候補は、1つの観測にまとめる
-                    if any(
-                        anchor.reference_index == candidate.reference_index
-                        and abs(anchor.alignment.start_seconds - alignment.start_seconds) <= 0.001
-                        and abs(anchor.alignment.rate_ratio - alignment.rate_ratio) * len(target) / rate <= 0.001
-                        for anchor in found
-                    ):
-                        continue
-                    found.append(AlignmentAnchor(position, candidate.reference_index, alignment))
+                    reference = references[candidate.reference_index]
+                    alignments = [WaveformAlignment.refine(target, rate, reference, candidate)]
+                    # 参照を少ないチャンネルへ混ぜた入力では、元のチャンネルごとに時刻調整が異なる場合がある
+                    ## 全チャンネルで最も強い一致だけを使うと、別のチャンネルに残る有効な位置が失われる
+                    if reference.channels > source.channels:
+                        alignments.extend(
+                            WaveformAlignment.refine(target, rate, reference, candidate, reference_channel=channel)
+                            for channel in range(reference.channels)
+                        )
+                    # 位置を確認したチャンネルだけに参照を絞らず、減算では元の全チャンネルを使う
+                    for alignment in alignments:
+                        if alignment is None:
+                            continue
+                        # 同じ位置へ収束した検索候補は、1つの観測にまとめる
+                        if any(
+                            anchor.reference_index == candidate.reference_index
+                            and abs(anchor.alignment.start_seconds - alignment.start_seconds) <= 0.001
+                            and abs(anchor.alignment.rate_ratio - alignment.rate_ratio) * len(target) / rate <= 0.001
+                            for anchor in found
+                        ):
+                            continue
+                        found.append(AlignmentAnchor(position, candidate.reference_index, alignment))
                 anchors.extend(found)
                 # 近い時刻調整は同じ候補の周辺探索で拾い、継続候補には直近の別シーンを2つ残す
                 for anchor in sorted(found, key=lambda item: item.alignment.correlation):
