@@ -601,7 +601,9 @@ class TimelineAlignment:
                     covariance += aligned.T @ aligned * weight
                     cross += aligned.T @ target * weight
                 if len(selected) > 0:
-                    ridge = max(float(np.trace(covariance)) * 1e-5, 1e-12)
+                    # 似た参照の差分へ大きな係数を割り当てると、別の区間では一致する波形まで打ち消してしまう
+                    ## チャンネル間の減算は許しつつ、係数を解く行列の条件数を最大11に抑える
+                    ridge = max(float(np.trace(covariance)) * 0.1, 1e-12)
                     track.channel_mapping = np.linalg.solve(covariance + np.eye(reference.channels) * ridge, cross)
                 observations = cls.observe(source, reference, track, first, stop)
                 scores[index, first // block : first // block + len(observations)] = observations**2

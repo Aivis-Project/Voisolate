@@ -22,7 +22,7 @@ from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.15'
+ALGORITHM_REVISION = '2026-09-15.16'
 
 
 @dataclass(frozen=True, slots=True)
