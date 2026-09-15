@@ -31,12 +31,13 @@ class SeparationEvaluation:
     """
 
     @staticmethod
-    def run(request_path: Path) -> None:
+    def run(request_path: Path, mode: SourceAudioProcessing = SourceAudioProcessing.General) -> None:
         """
         入力と出力の組をまとめて処理し、モデルを実行中に共有する。
 
         Args:
             request_path (Path): input と output を持つ項目の配列を保存した JSON
+            mode (SourceAudioProcessing): Big Beta 7 による音源分離か Bleed Suppressor によるノイズ除去
         """
 
         requests: list[dict[str, str]] = json.loads(request_path.read_text())
@@ -97,6 +98,12 @@ class SeparationEvaluation:
                 output_path = Path(request['output'])
                 metadata_path = output_path.with_suffix('.json')
                 if output_path.exists() and metadata_path.exists():
+                    # モデルごとの比較結果を区別するため、既存出力は処理記録のモデル名も照合する
+                    previous = json.loads(metadata_path.read_text())
+                    if previous.get('model') != separator.config.model_name:
+                        raise ValueError(
+                            f'Existing output uses a different model; select a new output path: {output_path}'
+                        )
                     print(f'Already processed: {output_path.name}', flush=True)
                     continue
                 if output_path.exists() or metadata_path.exists():
@@ -124,11 +131,18 @@ class SeparationEvaluation:
                     with patch.object(spec_utils, 'normalize', record_normalize):
                         separator.separate(separation_input, output_path)
                 elapsed = time.perf_counter() - started_at
-                # 単一の声ステムでは、入力と書き出しの2回だけが同じ信号経路へ掛かる
+                # 元の音量へ戻すために必要な、出力までの一様な音量補正を集計する
+                ## Bleed Suppressor は Instrumental と Bleed を個別に正規化するため、出力する Bleed 側の補正を使う
                 callers = [item['caller'] for item in normalizations]
-                if callers != ['separate', 'write_audio_soundfile']:
-                    raise RuntimeError(f'Normalization path changed; inspect gains before evaluation: {callers}')
-                total_gain = float(np.prod([item['gain'] for item in normalizations]))
+                if mode == SourceAudioProcessing.Denoise:
+                    expected_callers = ['separate', 'separate', 'separate', 'write_audio_soundfile']
+                    output_normalization_indices = [0, 2, 3]
+                else:
+                    expected_callers = ['separate', 'write_audio_soundfile']
+                    output_normalization_indices = [0, 1]
+                if callers != expected_callers:
+                    raise RuntimeError(f'Normalization path changed; inspect gains before evaluation: {normalizations}')
+                total_gain = float(np.prod([normalizations[index]['gain'] for index in output_normalization_indices]))
                 info = sf.info(output_path)
                 report = {
                     'input': str(source_path),
@@ -138,6 +152,7 @@ class SeparationEvaluation:
                     'versions': versions,
                     'model': separator.config.model_name,
                     'normalizations': normalizations,
+                    'output_normalization_indices': output_normalization_indices,
                     'total_gain': total_gain,
                     'gain_db': float(20 * np.log10(total_gain)),
                     'sample_rate': info.samplerate,
@@ -155,5 +170,11 @@ class SeparationEvaluation:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('requests', type=Path)
+    parser.add_argument(
+        '--mode',
+        choices=['general', 'denoise'],
+        default='general',
+        help='general: Big Beta 7, denoise: Bleed Suppressor',
+    )
     arguments = parser.parse_args()
-    SeparationEvaluation.run(arguments.requests)
+    SeparationEvaluation.run(arguments.requests, SourceAudioProcessing(arguments.mode))
