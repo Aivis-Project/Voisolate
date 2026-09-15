@@ -99,6 +99,61 @@ def test_cli_report_cannot_replace_audio(tmp_path: Path) -> None:
     assert output_path.exists() is False
 
 
+def test_cli_reference_folder_matches_explicit_files(tmp_path: Path) -> None:
+    """フォルダ指定でも同じ参照を使い、入力自身や既存出力を減算しない。"""
+
+    references = tmp_path / 'references'
+    references.mkdir()
+    generator = np.random.default_rng(812)
+    reference = generator.normal(0, 0.1, (8000 * 6, 1)).astype(np.float32)
+    target = reference * np.float32(0.3) + generator.normal(0, 0.02, reference.shape).astype(np.float32)
+    reference_path = references / 'music.WAV'
+    input_path = references / 'input.wav'
+    output_path = references / 'output.wav'
+    expected_path = tmp_path / 'expected.wav'
+    sf.write(reference_path, reference, 8000, subtype='FLOAT')
+    sf.write(input_path, target, 8000, subtype='FLOAT')
+    sf.write(output_path, target, 8000, subtype='FLOAT')
+    (references / 'input-alias.wav').hardlink_to(input_path)
+    (references / 'output-alias.wav').hardlink_to(output_path)
+    (references / 'music-alias.wav').hardlink_to(reference_path)
+    (references / 'notes.txt').write_text('not audio')
+    nested = references / 'nested'
+    nested.mkdir()
+    (nested / 'broken.wav').write_bytes(b'not audio')
+
+    expected = CliRunner().invoke(app, [str(input_path), str(expected_path), '-r', str(reference_path)])
+    actual = CliRunner().invoke(
+        app, [str(input_path), str(output_path), '-r', str(reference_path), '-r', str(references), '--overwrite']
+    )
+    assert expected.exit_code == actual.exit_code == 0, (expected.output, actual.output)
+    np.testing.assert_array_equal(sf.read(output_path)[0], sf.read(expected_path)[0])
+    np.testing.assert_array_equal(sf.read(input_path, dtype='float32', always_2d=True)[0], target)
+
+
+def test_cli_reference_folder_rejects_empty_selection_and_report_collision(tmp_path: Path) -> None:
+    """入力しかないフォルダと、収集した参照を JSON で上書きする指定を拒否する。"""
+
+    input_path = tmp_path / 'input.wav'
+    output_path = tmp_path / 'output.wav'
+    sf.write(input_path, np.ones(100, dtype=np.float32), 44100, subtype='FLOAT')
+    result = CliRunner().invoke(app, [str(input_path), str(output_path), '-r', str(tmp_path)])
+    assert result.exit_code == 1
+    assert 'フォルダ直下にありません' in result.output
+    assert output_path.exists() is False
+
+    reference_path = tmp_path / 'reference.wav'
+    sf.write(reference_path, np.zeros(100, dtype=np.float32), 44100, subtype='FLOAT')
+    original = reference_path.read_bytes()
+    result = CliRunner().invoke(
+        app,
+        [str(input_path), str(output_path), '-r', str(tmp_path), '--report', str(reference_path), '--overwrite'],
+    )
+    assert result.exit_code == 1
+    assert reference_path.read_bytes() == original
+    assert output_path.exists() is False
+
+
 def test_file_output_without_hard_link_support(tmp_path: Path) -> None:
     """ハードリンク非対応の保存先でも出力し、既存ファイルを保持する。"""
 

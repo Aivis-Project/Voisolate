@@ -27,6 +27,9 @@ voisolate input.wav output.wav --reference music.wav --report result.json
 # 複数の楽曲や別版も、ファイルごとに参照へ追加できます
 voisolate input.m4a output.wav -r track-a.wav -r track-b.wav -r track-a-another-version.wav
 
+# フォルダ直下の音声・動画をまとめて参照へ追加できます
+voisolate input.wav output.wav -r ./references
+
 # 残す声への影響を許容し、参照音の除去を優先する場合
 voisolate input.wav output-aggressive.wav -r music.wav --aggressive
 ```
@@ -34,6 +37,11 @@ voisolate input.wav output-aggressive.wav -r music.wav --aggressive
 参照が確認できた区間だけを減算し、結果の JSON に対応する参照と時刻、適用または見送りの理由を保存します。  
 既存の出力を置き換える場合は `--overwrite` を指定してください。  
 入力や参照と同じファイルへの出力はエラーになります。
+
+`-r` にはファイルとフォルダを混在させて指定できます。  
+フォルダでは WAV・FLAC・MP3・M4A・OGG・MKV・MP4 などの音声・動画をファイル名順に読み込み、サブフォルダは対象外とします。  
+処理対象と出力先のファイルはフォルダからの収集時に除外し、重複する参照は1回だけ読み込みます。  
+対象になるファイルがないフォルダや、読み込めない参照があればエラーになります。
 
 `--aggressive` は、帯域ごとの短い音量変化や音色差にも追従する強力モードです。  
 参照音の除去を優先するため、重なった発話の一部や息、声質も変わる場合があります。  
