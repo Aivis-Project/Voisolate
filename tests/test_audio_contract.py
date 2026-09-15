@@ -315,6 +315,34 @@ def test_simultaneous_source_positions_preserve_foreground(tmp_path: Path) -> No
     assert any(len(region.alternatives) > 0 for region in result.regions)
 
 
+def test_single_and_simultaneous_positions_within_one_scene(tmp_path: Path) -> None:
+    """単独位置だけが鳴る範囲と複数位置が重なる範囲が同じシーンにあっても、両方を減算する。"""
+
+    sample_rate = 16000
+    frames = sample_rate * 20
+    generator = np.random.default_rng(649215)
+    reference = generator.normal(0, 0.15, (sample_rate * 25, 2)).astype(np.float32)
+    first = sample_rate * 2
+    second = first + round(sample_rate * 0.081)
+    gain = np.repeat([1.0, 0.0, 0.8, 0.3], sample_rate * 5)[:, None]
+    other = np.repeat([0.0, 1.0, 0.3, 0.8], sample_rate * 5)[:, None]
+    background = (reference[first : first + frames] * gain + reference[second : second + frames] * other).astype(
+        np.float32
+    )
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, sample_rate, subtype='FLOAT')
+    with Canceller([path]) as canceller:
+        result = canceller.cancel(background, sample_rate)
+    assert result.audio is not None
+    # 正解が無音になる対照で、単独位置の除去精度と、重なる両位置の残留を同じ基準で測る
+    for start, stop in ((1, 4), (6, 9), (11, 14), (16, 19)):
+        selected = slice(sample_rate * start, sample_rate * stop)
+        ratio = np.sum(result.audio[selected].astype(np.float64) ** 2) / np.sum(
+            background[selected].astype(np.float64) ** 2
+        )
+        assert 10 * np.log10(ratio) < -60
+
+
 def test_overlapping_surround_reference_preserves_foreground(tmp_path: Path) -> None:
     """多チャンネルの参照を複数位置で併用しても、残す音を音色補正へ取り込まずに保つ。"""
 

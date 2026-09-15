@@ -18,10 +18,11 @@ import soundfile as sf
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceFilter
 from voisolate.matching import ReferenceIndex
+from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.9'
+ALGORITHM_REVISION = '2026-09-15.10'
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,13 +375,12 @@ class Canceller:
                     first - left_context,
                     stop + self.filter_taps // 2,
                     source.sample_rate,
-                    should_separate_positions=scene.has_overlapping_positions,
                 )
                 # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
                 ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
                 prediction = aligned[left_context : left_context + len(target)]
-                # 単独位置の参照でチャンネル数が異なる場合は、各出力に全参照チャンネルを使う FIR で数をそろえる
-                if aligned.shape[1] != target.shape[1] and scene.has_overlapping_positions is False:
+                # チャンネル数が異なる場合は、各出力に全参照チャンネルを使う FIR で数をそろえる
+                if aligned.shape[1] != target.shape[1]:
                     prediction = ReferenceFilter.fit_reference(
                         target,
                         aligned,
@@ -388,11 +388,27 @@ class Canceller:
                         max(self.filter_taps * 4, round(source.sample_rate * 0.1)),
                         np.ones(len(target), dtype=np.float32),
                     )
-                # 併用時は参照位置ごとの元チャンネルから推定する
-                ## 各位置の独立した音量調整は別の声へ追従しやすいため、全体に共通の倍率で表す
-                prediction = ReferenceFilter.refine(
-                    target, prediction, source.sample_rate, has_overlapping_positions=scene.has_overlapping_positions
-                )
+                prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
+                # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
+                ## 混在はシーン全体で確認済みなので、大きな主声が重なっても参照位置の候補は保つ
+                if scene.has_overlapping_positions is True:
+                    separate = TimelineAlignment.sample(
+                        scene,
+                        self._references,
+                        first - left_context,
+                        stop + self.filter_taps // 2,
+                        source.sample_rate,
+                        should_separate_positions=True,
+                    )[left_context : left_context + len(target)]
+                    channels = self._references[scene.matches[0].reference_index].channels
+                    multiple = ReferenceMixing.fit(
+                        target,
+                        [separate[:, index : index + channels] for index in range(0, separate.shape[1], channels)],
+                        source.sample_rate,
+                    )
+                    prediction = ReferenceMixing.blend(
+                        target, prediction, multiple, source.sample_rate, self.filter_taps
+                    )
                 # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
                 weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
                 if first == scene.start_sample:
