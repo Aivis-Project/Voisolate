@@ -30,7 +30,7 @@ class RecordingEvaluation:
         Args:
             manifest_path (Path): name、input、references、role を持つ録音一覧
             output_root (Path): 候補の出力先
-            filter_taps (int): 比較する減算フィルタの長さ
+            filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
         """
 
         requests: list[dict[str, str]] = []

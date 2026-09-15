@@ -1,4 +1,4 @@
-"""同じシーン内で重なる参照について、音量変化と混ざり方を推定する。"""
+"""参照のチャンネルの混ざり方と、位置ごとの音量変化を推定する。"""
 
 from typing import cast
 
@@ -13,7 +13,7 @@ from voisolate.audio import Audio
 
 class ReferenceMixing:
     """
-    複数の参照位置が同時に混ざる場合の、音色と位置ごとの音量変化を推定する。
+    参照チャンネルから各出力への音色と、参照位置ごとの音量変化を推定する。
     """
 
     @staticmethod
@@ -138,10 +138,10 @@ class ReferenceMixing:
             single (Audio): 参照位置を時間順に切り替えて推定した減算成分
             multiple (Audio): 同じ範囲で複数の参照位置を併用して推定した減算成分
             sample_rate (int): 各波形のサンプルレート
-            taps (int): チャンネル変換に使った FIR 長
+            taps (int): 配合率を求める最小区間の基準サンプル数
 
         Returns:
-            Audio: 0.5秒ごとの配合率を10msで滑らかにつないだ減算成分
+            Audio: 局所的な配合率を10msで滑らかにつないだ減算成分
         """
 
         # 大音量の別音がある帯域だけで配合を決めず、全帯域の残差の絶対値を足して比較する

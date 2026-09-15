@@ -22,7 +22,7 @@ from voisolate.mixing import ReferenceMixing
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
-ALGORITHM_REVISION = '2026-09-15.10'
+ALGORITHM_REVISION = '2026-09-15.11'
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,14 +103,14 @@ class Canceller:
 
     def __init__(self, references: Sequence[str | Path] = (), *, filter_taps: int = 64) -> None:
         """
-        参照音声を開き、チャンネル数が異なる場合の変換用フィルタを設定する。
+        参照音声を開き、参照位置の配合を推定する区間長の基準を設定する。
 
-        フィルタの推定には、参照チャンネル数とタップ数の積を一辺とする正方行列を使います。
-        長いフィルタではメモリ使用量が二乗で増え、処理時間も長くなるため、通常は既定値を使います。
+        複数の参照位置を併用するときは、`filter_taps` の4倍か0.5秒分のサンプル数の大きい方を1区間として配合率を求めます。
+        音色補正の長さはサンプルレートに応じて内部で決まります。通常は既定値を使います。
 
         Args:
             references (Sequence[str | Path]): 検索対象の参照ファイル (空なら入力をそのまま返す)
-            filter_taps (int): チャンネル数が異なる参照の変換に使う FIR 長 (既定は64タップ)
+            filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数 (既定は64)
         """
 
         if filter_taps < 1 or filter_taps > 4096:
@@ -124,7 +124,7 @@ class Canceller:
             raise
         # 検索用特徴は初回の処理で作り、同じインスタンスからの次の入力へ再利用する
         self._index: ReferenceIndex | None = None
-        # チャンネル数が異なる参照を変換するときに使うフィルタの長さを保持する
+        # 参照の前後余白と、複数位置の配合を推定する最小区間の基準を保持する
         self.filter_taps = filter_taps
         # close() 後の呼び出しでは、参照を再利用する前にエラーを返す
         self._is_closed = False
@@ -379,16 +379,12 @@ class Canceller:
                 # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
                 ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
                 prediction = aligned[left_context : left_context + len(target)]
-                # チャンネル数が異なる場合は、各出力に全参照チャンネルを使う FIR で数をそろえる
-                if aligned.shape[1] != target.shape[1]:
-                    prediction = ReferenceFilter.fit_reference(
-                        target,
-                        aligned,
-                        self.filter_taps,
-                        max(self.filter_taps * 4, round(source.sample_rate * 0.1)),
-                        np.ones(len(target), dtype=np.float32),
-                    )
-                prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
+                # チャンネル数が異なる参照は、全チャンネルを使って音色と音量を一緒に推定する
+                ## 音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
+                if prediction.shape[1] != target.shape[1]:
+                    prediction = ReferenceMixing.fit(target, [prediction], source.sample_rate)
+                else:
+                    prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
                 # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
                 ## 混在はシーン全体で確認済みなので、大きな主声が重なっても参照位置の候補は保つ
                 if scene.has_overlapping_positions is True:
@@ -510,7 +506,7 @@ def cancel(
         audio (Audio): float32 の入力波形
         sample_rate (int): 入力のサンプルレート
         references (Sequence[str | Path]): 参照ファイルの一覧
-        filter_taps (int): チャンネル数が異なる参照の変換に使う FIR 長
+        filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
 
     Returns:
         CancellationResult: 出力波形と処理情報
@@ -536,7 +532,7 @@ def cancel_file(
         output_path (str | Path): 出力 WAV の保存先
         references (Sequence[str | Path]): 参照ファイルの一覧
         overwrite (bool): 既存の出力ファイルを置き換えるか
-        filter_taps (int): チャンネル数が異なる参照の変換に使う FIR 長
+        filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
 
     Returns:
         CancellationResult: 保存先と処理情報

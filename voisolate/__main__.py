@@ -21,7 +21,7 @@ def main(
     ] = None,
     report: Annotated[Path | None, typer.Option(help='対応区間と処理結果を保存する JSON')] = None,
     overwrite: Annotated[bool, typer.Option(help='既存の出力ファイルを置き換える')] = False,
-    filter_taps: Annotated[int, typer.Option(help='参照と入力のチャンネル数が異なる場合の変換用フィルタ長')] = 64,
+    filter_taps: Annotated[int, typer.Option(help='参照位置の配合を推定する区間長の基準サンプル数 (通常は64)')] = 64,
 ) -> None:
     """
     音声を減算処理し、保存先と適用件数を表示する。
@@ -32,7 +32,7 @@ def main(
         reference (list[Path] | None): 参照ファイルの一覧
         report (Path | None): 任意の処理情報の保存先
         overwrite (bool): 既存出力を置き換えるか
-        filter_taps (int): チャンネル数が異なる参照の変換に使う FIR 長
+        filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
     """
 
     try:

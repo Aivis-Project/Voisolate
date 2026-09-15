@@ -29,7 +29,7 @@ class CandidateComparison:
             scenes_path (Path): 固定したシーン一覧
             results_root (Path): この候補の出力先
             split (str): development または held_out
-            filter_taps (int): 比較するフィルタ長
+            filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
         """
 
         scenes = [scene for scene in json.loads(scenes_path.read_text()) if scene['split'] == split]

@@ -343,14 +343,17 @@ def test_single_and_simultaneous_positions_within_one_scene(tmp_path: Path) -> N
         assert 10 * np.log10(ratio) < -60
 
 
-def test_overlapping_surround_reference_preserves_foreground(tmp_path: Path) -> None:
-    """多チャンネルの参照を複数位置で併用しても、残す音を音色補正へ取り込まずに保つ。"""
+@pytest.mark.parametrize('reference_channels,target_channels', [(1, 2), (2, 1), (2, 6), (6, 2)])
+def test_overlapping_reference_channels_preserve_foreground(
+    tmp_path: Path, reference_channels: int, target_channels: int
+) -> None:
+    """チャンネル数が異なる参照を複数位置で併用しても、残す音を音色補正へ取り込まずに保つ。"""
 
     sample_rate = 16000
     frames = sample_rate * 16
     generator = np.random.default_rng(483727)
-    reference = generator.normal(0, 0.12, (sample_rate * 24, 6)).astype(np.float32)
-    mapping = generator.uniform(0.1, 1, (6, 2)) / 6
+    reference = generator.normal(0, 0.12, (sample_rate * 24, reference_channels)).astype(np.float32)
+    mapping = generator.uniform(0.1, 1, (reference_channels, target_channels)) / reference_channels
     first = sample_rate * 3
     second = first + round(sample_rate * 0.081)
     gain = np.where(np.arange(frames) < frames // 2, 0.8, 0.3)[:, None]
@@ -363,7 +366,7 @@ def test_overlapping_surround_reference_preserves_foreground(tmp_path: Path) -> 
     with Canceller([path]) as canceller:
         result = canceller.cancel(background + foreground, sample_rate)
     assert result.audio is not None
-    # 参照側だけが6チャンネルの条件で、減算量と独立した主声の振幅を別々に測る
+    # チャンネル数を変換する条件で、減算量と独立した主声の振幅を別々に測る
     for start, stop in ((sample_rate, sample_rate * 5), (sample_rate * 11, sample_rate * 15)):
         error = result.audio[start:stop].astype(np.float64) - foreground[start:stop]
         ratio = np.sum(error**2) / np.sum(background[start:stop].astype(np.float64) ** 2)
