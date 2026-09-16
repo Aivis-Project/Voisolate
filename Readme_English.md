@@ -1,7 +1,7 @@
 # Voisolate
 
 A Python library and CLI that extracts vocals and speech from audio as cleanly as possible.  
-Point it at your files and the default pipeline runs, combining two separation models (Big Beta 7 and Bleed Suppressor).  
+Point it at your files and the default pipeline runs: source separation (Big Beta 7) combined with noise suppression (Bleed Suppressor).  
 If you have the original recordings of the BGM or songs playing behind your voice data, pass them as references and Voisolate cancels the matching audio before the models run, which removes far more than separation alone.
 
 The main use case is building speech datasets for TTS and ASR from noisy sources that mix background music, sound effects, or other voices with the voice you want.  
@@ -67,10 +67,10 @@ Select with `-m / --mode`. The default is `ensemble`.
 
 | Mode | Processing | Suited to |
 | --- | --- | --- |
-| `ensemble` (default) | Runs both Big Beta 7 and Bleed Suppressor on the same input and combines their outputs to extract vocals as cleanly as possible | Most recordings |
-| `separate` | Vocal extraction with Big Beta 7 | When processing time matters |
-| `denoise` | Bleed and noise removal with Bleed Suppressor | Clear speech with only some noise to remove |
-| `subtract` | Cancel the matched reference audio only (no models) | When you want the raw difference from the reference |
+| `ensemble` (default) | Source separation + noise suppression: extracts vocals with Big Beta 7, then combines the result with Bleed Suppressor's output so that background music, sound effects, and bleed left by either model alone are removed | Most recordings; slower, but the cleanest result |
+| `separate` | Source separation only: vocal extraction with Big Beta 7 | When removing music and ambience is enough and speed matters |
+| `denoise` | Noise suppression only: Bleed Suppressor keeps the voice and reduces noise and bleed | Recordings where the voice is already clear and only some noise remains |
+| `subtract` | Cancel the matched reference audio only, without any model | When you want the raw difference from the reference |
 
 References are optional for `ensemble` / `separate` / `denoise`; when given, the matching audio is cancelled before the models run.  
 `subtract` requires at least one reference and exits with an error at startup if none can be loaded.  

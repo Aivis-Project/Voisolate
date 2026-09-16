@@ -12,7 +12,10 @@ from voisolate import SeparationMode, Separator, Stem, is_processed_audio, outpu
 
 
 app = typer.Typer(
-    help='Extract vocals from audio as cleanly as possible. Point it at files or folders; the defaults are tuned so no further options are needed.',
+    help=(
+        'Extract vocals from audio as cleanly as possible. Point it at files or folders; the defaults are tuned so no further options are needed. '
+        'If you have the original recordings of music or speech mixed into the input, pass them with --reference and they are cancelled before the models run.'
+    ),
 )
 console = Console()
 
@@ -76,17 +79,21 @@ def _expected_outputs(input_path: Path, mode: SeparationMode, stem: Stem, output
     return [output_path_for(input_path, mode, stem, output_dir)]
 
 
-@app.command(help='Extract vocals from files or folders and save tagged 24-bit FLAC files.')
+@app.command(help='Extract vocals from files or folders and save them as tagged 24-bit FLAC files next to the inputs.')
 def main(
-    input_paths: Annotated[list[Path], typer.Option('--input', '-i', help='Audio file or folder to process. Repeatable.', exists=True, readable=True)],
-    mode: Annotated[SeparationMode, typer.Option('--mode', '-m', help='subtract, separate, denoise, or ensemble.')] = SeparationMode.Ensemble,
-    references: Annotated[list[Path] | None, typer.Option('--reference', '-r', help='Original recording to cancel. Repeatable.', exists=True, readable=True)] = None,
-    stem: Annotated[Stem, typer.Option('--stem', help='Save vocals, instrumental, or both.')] = Stem.Vocals,
-    force: Annotated[bool, typer.Option('--force', '-f', help='Regenerate existing outputs.')] = False,
-    reprocess: Annotated[bool, typer.Option('--reprocess', help='Process files already produced by Voisolate.')] = False,
-    keep_intermediate: Annotated[bool, typer.Option('--keep-intermediate', help='Save audio after each processing stage.')] = False,
-    match_input_format: Annotated[bool, typer.Option('--match-input-format', help='Match input sample rate and channel count.')] = False,
-    output: Annotated[Path | None, typer.Option('--output', '-o', help='Folder for all outputs.', file_okay=False, dir_okay=True)] = None,
+    input_paths: Annotated[list[Path], typer.Option('--input', '-i', help='Audio file or folder to process. Repeatable. Folders are scanned one level deep; files already produced by Voisolate are skipped.', exists=True, readable=True)],
+    mode: Annotated[SeparationMode, typer.Option('--mode', '-m', help=(
+                'ensemble (default): source separation + noise suppression, i.e. run Big Beta 7 and Bleed Suppressor on the same input and combine their outputs to extract vocals as cleanly as possible. '
+                'separate: Big Beta 7 only, faster. denoise: Bleed Suppressor only, for clear speech with some noise or bleed. '
+                'subtract: cancel the matched --reference audio only, without any model.'
+            ),)] = SeparationMode.Ensemble,
+    references: Annotated[list[Path] | None, typer.Option('--reference', '-r', help='Original recording of music or program audio that may play inside the input and should be cancelled before the models run. File or folder, repeatable. Optional for model modes, required for subtract.', exists=True, readable=True)] = None,
+    stem: Annotated[Stem, typer.Option('--stem', help='What to save: vocals only (default), inst (the input minus the extracted vocals), or both.')] = Stem.Vocals,
+    force: Annotated[bool, typer.Option('--force', '-f', help='Regenerate outputs that already exist from the original audio.')] = False,
+    reprocess: Annotated[bool, typer.Option('--reprocess', help='Also accept files Voisolate already produced as inputs and apply the mode again, saving a new file next to them.')] = False,
+    keep_intermediate: Annotated[bool, typer.Option('--keep-intermediate', help='Also save the audio after each stage (subtract, separate, denoise) next to the final output.')] = False,
+    match_input_format: Annotated[bool, typer.Option('--match-input-format', help='Convert the output back to the input sample rate and channel count (audio lost in processing is not recovered).')] = False,
+    output: Annotated[Path | None, typer.Option('--output', '-o', help='Folder for all outputs. Default: next to each input file.', file_okay=False, dir_okay=True)] = None,
 ) -> None:
     """
     音声ファイルまたはフォルダから声を抽出し、専用タグ付きの 24-bit FLAC へ保存する。
