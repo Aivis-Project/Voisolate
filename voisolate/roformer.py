@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import gc
+import logging
 import shutil
 import subprocess
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import soundfile as sf
@@ -171,11 +173,15 @@ class RoformerSeparator:
             output_single_stem=self._config.output_stem,
             sample_rate=OUTPUT_SAMPLE_RATE,
             use_soundfile=True,
+            # 工程ごとの INFO ログは Rich の進捗表示を崩すため、警告以上だけを通す
+            log_level=logging.WARNING,
         )
         separator.load_model(model_filename=self._config.model_name)
         self.separator = separator
         self._model = _require_mdxc_model(separator)
+        self._disable_progress_bars()
         self._reduce_target_roformer_memory()
+        self._preferred_device = str(self._active_model().torch_device)
 
     @property
     def model_name(self) -> str:
@@ -212,11 +218,13 @@ class RoformerSeparator:
         with TemporaryDirectory(prefix='.roformer-input-', dir=self.output_dir) as temporary_dir:
             self._temporary_input_dir = Path(temporary_dir)
             try:
-                model_input_path = self._prepare_model_input(source_path)
-                prepared_path = self._prepare_short_input(model_input_path)
+                prepared_source = self._prepare_model_input(source_path)
+                input_scale = self._input_scale(prepared_source)
+                scaled_source = self._scale_input(prepared_source, input_scale)
+                model_input_path = self._prepare_short_input(scaled_source)
                 output_name = f'{target_path.stem}-{self.mode}'
                 output_files = separator.separate(
-                    str(prepared_path),
+                    str(model_input_path),
                     custom_output_names={self._config.output_stem: output_name},
                 )
                 if len(output_files) == 0:
@@ -228,7 +236,7 @@ class RoformerSeparator:
                     generated_path = self.output_dir / f'{output_name}.wav'
                 if generated_path.is_file() is False:
                     raise RuntimeError(f'Roformer output was not found. source: {source_path}')
-                self._publish_output(generated_path, model_input_path, target_path)
+                self._publish_output(generated_path, prepared_source, target_path, input_scale)
             finally:
                 self._temporary_input_dir = None
                 # 分離器の一時出力だけを回収し、完成した音声は指定の保存先に残す
@@ -253,6 +261,42 @@ class RoformerSeparator:
         if torch.cuda.is_available() is True:
             torch.cuda.empty_cache()
 
+    def move_to(self, device: str) -> None:
+        """
+        モデル本体と分離器の転送先を同時に切り替える。
+
+        Args:
+            device (str): PyTorch が解釈できる転送先デバイス
+        """
+
+        import torch
+
+        model = self._active_model()
+        target = torch.device(device)
+        model_run = model.model_run
+        if model_run is None:
+            raise RuntimeError('The Roformer model has not been loaded.')
+        model_run.to(target)
+        model.torch_device = target
+        if self.separator is not None:
+            self.separator.torch_device = target
+
+    def restore_device(self) -> None:
+        """待機中に CPU へ退避したモデルを通常の転送先へ戻す。"""
+
+        self.move_to(self._preferred_device)
+
+    @staticmethod
+    def _disable_progress_bars() -> None:
+        """Rich の2段表示を保つため audio-separator 内部の tqdm を無効にする。"""
+
+        from audio_separator.separator.architectures import mdxc_separator
+
+        def passthrough(items: Iterable[Any]) -> Iterable[Any]:
+            return items
+
+        mdxc_separator.tqdm = passthrough
+
     def _prepare_local_model_files(self) -> None:
         """Big Beta 7 の本体と設定を共有キャッシュへ配置する。"""
 
@@ -274,6 +318,37 @@ class RoformerSeparator:
             temporary_path = target_path.with_suffix(f'{target_path.suffix}.part')
             shutil.copyfile(downloaded_path, temporary_path)
             temporary_path.replace(target_path)
+
+    @staticmethod
+    def _input_scale(source_path: Path) -> float:
+        """モデルの正規化しきい値へ合わせる入力倍率を求める。"""
+
+        peak = 0.0
+        with sf.SoundFile(source_path) as source:
+            while True:
+                chunk = source.read(44100 * 30, dtype='float32', always_2d=True)
+                if len(chunk) == 0:
+                    break
+                peak = max(peak, float(np.max(np.abs(chunk))))
+        return NORMALIZATION_THRESHOLD / peak if peak > NORMALIZATION_THRESHOLD else 1.0
+
+    def _scale_input(self, source_path: Path, scale: float) -> Path:
+        """入力ピークが高い場合だけ一時 WAV へ縮小する。"""
+
+        if scale == 1.0:
+            return source_path
+        temporary_input_dir = self._temporary_input_dir or self.output_dir
+        temporary_input_dir.mkdir(parents=True, exist_ok=True)
+        scaled_path = temporary_input_dir / 'scaled-input.wav'
+        with sf.SoundFile(source_path) as source, sf.SoundFile(
+            scaled_path, mode='w', samplerate=source.samplerate, channels=source.channels, format='WAV', subtype='FLOAT'
+        ) as target:
+            while True:
+                chunk = source.read(44100 * 30, dtype='float32', always_2d=True)
+                if len(chunk) == 0:
+                    break
+                target.write(np.asarray(chunk * np.float32(scale), dtype=np.float32))
+        return scaled_path
 
     def _prepare_model_input(self, source_path: Path) -> Path:
         """
@@ -408,7 +483,7 @@ class RoformerSeparator:
         sf.write(padded_path, padded_audio, source_sample_rate, format='WAV', subtype='FLOAT')
         return padded_path
 
-    def _publish_output(self, generated_path: Path, source_path: Path, target_path: Path) -> None:
+    def _publish_output(self, generated_path: Path, source_path: Path, target_path: Path, input_scale: float = 1.0) -> None:
         """
         分離結果をステレオ・44.1kHz・float32 へそろえ、元の再生時間へ切り詰めて保存する。
 
@@ -454,6 +529,6 @@ class RoformerSeparator:
                     audio = source.read(min(remaining, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True)
                     if generated_info.channels == 1:
                         audio = np.repeat(audio, 2, axis=1)
-                    output.write(audio)
+                    output.write(np.asarray(audio / np.float32(input_scale), dtype=np.float32))
                     remaining -= len(audio)
             temporary_path.replace(target_path)

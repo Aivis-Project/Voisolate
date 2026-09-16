@@ -3,6 +3,7 @@
 import errno
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -12,7 +13,7 @@ import soxr
 from scipy import signal
 from typer.testing import CliRunner
 
-from voisolate import Canceller, ReferenceTracks, cancel, cancel_file
+from voisolate import Canceller, ReferenceTracks, cancel, cancel_file, read_voisolate_tags
 from voisolate.__main__ import app
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
@@ -113,23 +114,20 @@ def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:
     np.testing.assert_array_equal(sf.read(surround_path, dtype='float32')[0], reference[:, 2:])
 
 
-def test_cli_report_cannot_replace_audio(tmp_path: Path) -> None:
-    """JSON の保存先へ入力音声を指定したとき、処理前に拒否する。"""
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        ['input.wav', 'output.wav'],
+        ['-i', 'input.wav', '--overwrite'],
+        ['-i', 'input.wav', '--report', 'report.json'],
+        ['-i', 'input.wav', '--intermediate-dir', 'intermediate'],
+    ],
+)
+def test_cli_rejects_legacy_syntax(arguments: list[str]) -> None:
+    """旧 CLI の位置引数とオプションを Typer の入力エラーにする。"""
 
-    input_path = tmp_path / 'input.wav'
-    output_path = tmp_path / 'output.wav'
-    sf.write(input_path, np.ones(100, dtype=np.float32), 44100, subtype='FLOAT')
-    original = input_path.read_bytes()
-    result = CliRunner().invoke(app, [str(input_path), str(output_path), '--report', str(input_path), '--overwrite'])
-    assert result.exit_code == 1
-    assert input_path.read_bytes() == original
-    assert output_path.exists() is False
-    report_alias = tmp_path / 'report.json'
-    report_alias.hardlink_to(input_path)
-    result = CliRunner().invoke(app, [str(input_path), str(output_path), '--report', str(report_alias), '--overwrite'])
-    assert result.exit_code == 1
-    assert input_path.read_bytes() == original
-    assert output_path.exists() is False
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 2
 
 
 def test_cli_reference_folder_matches_explicit_files(tmp_path: Path) -> None:
@@ -142,52 +140,47 @@ def test_cli_reference_folder_matches_explicit_files(tmp_path: Path) -> None:
     target = reference * np.float32(0.3) + generator.normal(0, 0.02, reference.shape).astype(np.float32)
     reference_path = references / 'music.WAV'
     input_path = references / 'input.wav'
-    output_path = references / 'output.wav'
-    expected_path = tmp_path / 'expected.wav'
+    expected_dir = tmp_path / 'expected'
+    actual_dir = tmp_path / 'actual'
     sf.write(reference_path, reference, 8000, subtype='FLOAT')
     sf.write(input_path, target, 8000, subtype='FLOAT')
-    sf.write(output_path, target, 8000, subtype='FLOAT')
     (references / 'input-alias.wav').hardlink_to(input_path)
-    (references / 'output-alias.wav').hardlink_to(output_path)
     (references / 'music-alias.wav').hardlink_to(reference_path)
     (references / 'notes.txt').write_text('not audio')
     nested = references / 'nested'
     nested.mkdir()
     (nested / 'broken.wav').write_bytes(b'not audio')
 
-    # ここでは参照の収集と減算を検証し、後段の分離モデルは入力をそのまま保存する代役にする
-    with patch('voisolate.separator.RoformerSeparator') as model:
-        model.return_value.separate_file.side_effect = shutil.copyfile
-        expected = CliRunner().invoke(app, [str(input_path), str(expected_path), '-r', str(reference_path)])
-        actual = CliRunner().invoke(
-            app, [str(input_path), str(output_path), '-r', str(reference_path), '-r', str(references), '--overwrite']
-        )
+    expected = CliRunner().invoke(
+        app,
+        ['-i', str(input_path), '-m', 'subtract', '-r', str(reference_path), '-o', str(expected_dir)],
+    )
+    actual = CliRunner().invoke(
+        app,
+        ['-i', str(input_path), '-m', 'subtract', '-r', str(references), '-o', str(actual_dir)],
+    )
     assert expected.exit_code == actual.exit_code == 0, (expected.output, actual.output)
-    np.testing.assert_array_equal(sf.read(output_path)[0], sf.read(expected_path)[0])
+    expected_path = expected_dir / 'input.voisolate-subtract.flac'
+    actual_path = actual_dir / 'input.voisolate-subtract.flac'
+    np.testing.assert_array_equal(sf.read(actual_path)[0], sf.read(expected_path)[0])
+    assert sf.info(actual_path).subtype == 'PCM_24'
+    assert read_voisolate_tags(actual_path) == {
+        'VOISOLATE_VERSION': '1.0.0',
+        'VOISOLATE_MODE': 'subtract',
+        'VOISOLATE_STEM': 'subtracted',
+        'VOISOLATE_REFERENCE': 'applied',
+    }
     np.testing.assert_array_equal(sf.read(input_path, dtype='float32', always_2d=True)[0], target)
 
 
-def test_cli_reference_folder_rejects_empty_selection_and_report_collision(tmp_path: Path) -> None:
-    """入力しかないフォルダと、収集した参照を JSON で上書きする指定を拒否する。"""
+def test_cli_reference_folder_rejects_empty_selection(tmp_path: Path) -> None:
+    """入力しかない参照フォルダを英語のエラーで拒否する。"""
 
     input_path = tmp_path / 'input.wav'
-    output_path = tmp_path / 'output.wav'
     sf.write(input_path, np.ones(100, dtype=np.float32), 44100, subtype='FLOAT')
-    result = CliRunner().invoke(app, [str(input_path), str(output_path), '-r', str(tmp_path)])
+    result = CliRunner().invoke(app, ['-i', str(input_path), '-r', str(tmp_path)])
     assert result.exit_code == 1
-    assert 'フォルダ直下にありません' in result.output
-    assert output_path.exists() is False
-
-    reference_path = tmp_path / 'reference.wav'
-    sf.write(reference_path, np.zeros(100, dtype=np.float32), 44100, subtype='FLOAT')
-    original = reference_path.read_bytes()
-    result = CliRunner().invoke(
-        app,
-        [str(input_path), str(output_path), '-r', str(tmp_path), '--report', str(reference_path), '--overwrite'],
-    )
-    assert result.exit_code == 1
-    assert reference_path.read_bytes() == original
-    assert output_path.exists() is False
+    assert 'No audio or video files were found directly in the reference folder.' in result.output
 
 
 def test_file_output_without_hard_link_support(tmp_path: Path) -> None:
@@ -208,11 +201,80 @@ def test_cli_reports_unreadable_audio_without_a_traceback(tmp_path: Path) -> Non
     """デコーダーの失敗を CLI のエラー表示へまとめる。"""
 
     input_path = tmp_path / 'broken.wav'
+    reference_path = tmp_path / 'reference.wav'
     input_path.write_bytes(b'not audio')
-    result = CliRunner().invoke(app, [str(input_path), str(tmp_path / 'output.wav')])
+    sf.write(reference_path, np.ones(8000, dtype=np.float32), 8000, subtype='FLOAT')
+    result = CliRunner().invoke(app, ['-i', str(input_path), '-m', 'subtract', '-r', str(reference_path)])
     assert result.exit_code == 1
-    assert '処理に失敗しました' in result.output
+    assert 'Failed to process' in result.output
     assert 'Traceback' not in result.output
+
+
+def test_cli_saves_tagged_24_bit_flac(tmp_path: Path) -> None:
+    """新 CLI の入出力指定で、専用タグ付きの 24-bit FLAC を作る。"""
+
+    input_path = tmp_path / 'input.wav'
+    output_dir = tmp_path / 'output'
+    sf.write(input_path, np.linspace(-0.5, 0.5, 44100, dtype=np.float32), 44100, subtype='FLOAT')
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        result = CliRunner().invoke(app, ['-i', str(input_path), '-m', 'separate', '-o', str(output_dir)])
+    output_path = output_dir / 'input.voisolate-separate.flac'
+    assert result.exit_code == 0, result.output
+    assert sf.info(output_path).subtype == 'PCM_24'
+    assert read_voisolate_tags(output_path) == {
+        'VOISOLATE_VERSION': '1.0.0',
+        'VOISOLATE_MODE': 'separate',
+        'VOISOLATE_STEM': 'vocals',
+        'VOISOLATE_REFERENCE': 'none',
+    }
+
+
+def test_cli_intermediate_names_are_processed_outputs(tmp_path: Path) -> None:
+    """中間音声を工程順の名前で保存し、次回の通常実行でスキップする。"""
+
+    input_path = tmp_path / 'recording.wav'
+    reference_path = tmp_path / 'reference.wav'
+    output_dir = tmp_path / 'output'
+    audio = np.linspace(-0.25, 0.25, 44100, dtype=np.float32)
+    sf.write(input_path, audio, 44100, subtype='FLOAT')
+    sf.write(reference_path, audio, 44100, subtype='FLOAT')
+
+    def cancel_file(source: Path, target: Path) -> SimpleNamespace:
+        shutil.copyfile(source, target)
+        return SimpleNamespace(regions=[SimpleNamespace(status='applied')])
+
+    with (
+        patch('voisolate.separator.Canceller') as canceller,
+        patch('voisolate.separator.RoformerSeparator') as model,
+    ):
+        canceller.return_value.cancel_file.side_effect = cancel_file
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        first = CliRunner().invoke(
+            app,
+            [
+                '-i',
+                str(input_path),
+                '-r',
+                str(reference_path),
+                '--keep-intermediate',
+                '-o',
+                str(output_dir),
+            ],
+        )
+    expected_names = {
+        'recording.voisolate-ensemble.1-subtract.flac',
+        'recording.voisolate-ensemble.2-separate.flac',
+        'recording.voisolate-ensemble.3-denoise.flac',
+    }
+    assert first.exit_code == 0, first.output
+    assert expected_names <= {path.name for path in output_dir.iterdir()}
+
+    intermediate_path = output_dir / 'recording.voisolate-ensemble.2-separate.flac'
+    second = CliRunner().invoke(app, ['-i', str(intermediate_path), '-o', str(output_dir)])
+    assert second.exit_code == 0, second.output
+    assert 'already processed; use --reprocess' in second.output
+    assert (output_dir / 'recording.voisolate-ensemble.2-separate.voisolate-ensemble.flac').exists() is False
 
 
 def test_multichannel_search_retains_quieter_channel_timing() -> None:

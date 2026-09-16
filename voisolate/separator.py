@@ -1,9 +1,10 @@
-"""参照音源による減算と分離モデルを組み合わせ、声を抽出する。"""
+"""参照減算と音源分離モデルを組み合わせる公開 API。"""
 
-import shutil
-import subprocess
+from __future__ import annotations
+
+import gc
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -19,24 +20,32 @@ from voisolate.canceller import CancellationResult, Canceller
 from voisolate.roformer import ROFORMER_MODE_CONFIGS, RoformerMode, RoformerSeparator
 
 
+PRODUCT_VERSION = '1.0.0'
+
+
 class SeparationMode(StrEnum):
     """声の抽出に使う処理方式。"""
 
+    Subtract = 'subtract'
     Separate = 'separate'
-    SeparateAndDenoise = 'separate-and-denoise'
     Denoise = 'denoise'
+    Ensemble = 'ensemble'
 
 
-MODELS_BY_MODE: dict[SeparationMode, tuple[RoformerMode, ...]] = {
-    SeparationMode.Separate: ('separate',),
-    SeparationMode.SeparateAndDenoise: ('separate', 'denoise'),
-    SeparationMode.Denoise: ('denoise',),
-}
+class Stem(StrEnum):
+    """保存する音声の種類。"""
+
+    Vocals = 'vocals'
+    Inst = 'inst'
+    Both = 'both'
+
+
+ProgressCallback = Callable[[str, str], None]
 
 
 @dataclass(slots=True)
 class SeparationResult:
-    """抽出した声の波形または保存先と、使用した処理方式を返す。"""
+    """抽出した声とインスト、または保存先と処理情報を返す。"""
 
     mode: SeparationMode
     model_names: tuple[str, ...]
@@ -50,13 +59,16 @@ class SeparationResult:
     cancellation: CancellationResult | None = None
     output_path: Path | None = None
     audio: Audio | None = None
+    vocals: Audio | None = None
+    instrumental: Audio | None = None
+    reference_applied: bool = False
 
     def metadata(self) -> dict[str, Any]:
         """
         波形を含まない、JSON へ保存できる処理情報を返す。
 
         Returns:
-            dict[str, Any]: 処理方式、音声形式、参照減算の記録
+            dict[str, Any]: 入出力の形式、処理時間、参照減算の結果を含む処理情報
         """
 
         return {
@@ -70,8 +82,102 @@ class SeparationResult:
             'output_peak': self.output_peak,
             'elapsed_seconds': self.elapsed_seconds,
             'output_path': str(self.output_path) if self.output_path is not None else None,
+            'reference': 'applied' if self.reference_applied else 'none',
             'cancellation': self.cancellation.metadata() if self.cancellation is not None else None,
         }
+
+
+def output_path_for(
+    input_path: str | Path,
+    mode: SeparationMode | str,
+    stem: Stem | str = Stem.Vocals,
+    output_dir: str | Path | None = None,
+) -> Path:
+    """
+    入力名と処理方式から仕様に沿った FLAC 保存先を返す。
+
+    Args:
+        input_path (str | Path): 処理対象の音声ファイル
+        mode (SeparationMode | str): 声の抽出に使う処理方式
+        stem (Stem | str): 保存する音声の種類
+        output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+
+    Returns:
+        Path: モードと音声の種類を含む FLAC の保存先
+    """
+
+    source = Path(input_path)
+    selected_mode = SeparationMode(mode)
+    selected_stem = Stem(stem)
+    suffix = '-inst' if selected_stem is Stem.Inst else ''
+    if selected_mode is SeparationMode.Subtract:
+        suffix = ''
+    directory = Path(output_dir) if output_dir is not None else source.parent
+    return directory / f'{source.stem}.voisolate-{selected_mode.value}{suffix}.flac'
+
+
+def read_voisolate_tags(path: str | Path) -> dict[str, str]:
+    """
+    FLAC の Voisolate 専用タグを読み取る。
+
+    Args:
+        path (str | Path): タグを読み取る音声ファイル
+
+    Returns:
+        dict[str, str]: 見つかった Voisolate 専用タグ (読み取れない場合は空の辞書)
+    """
+
+    try:
+        from mutagen.flac import FLAC
+
+        audio = FLAC(str(path))
+    except Exception:
+        return {}
+    return {
+        key: str(audio[key][0])
+        for key in ('VOISOLATE_VERSION', 'VOISOLATE_MODE', 'VOISOLATE_STEM', 'VOISOLATE_REFERENCE')
+        if key in audio and len(audio[key]) > 0
+    }
+
+
+def is_processed_audio(path: str | Path) -> bool:
+    """
+    名前または専用タグから Voisolate の生成物か判定する。
+
+    Args:
+        path (str | Path): 判定する音声ファイル
+
+    Returns:
+        bool: Voisolate の生成物と判定した場合は True
+    """
+
+    candidate = Path(path)
+    if '.voisolate-' in candidate.name:
+        return True
+    return 'VOISOLATE_MODE' in read_voisolate_tags(candidate)
+
+
+def _write_flac(path: Path, audio: Audio, sample_rate: int, mode: SeparationMode, stem: str, reference: str) -> float:
+    """波形をピーク処理して 24-bit FLAC へ原子的に保存する。"""
+
+    array = np.asarray(audio, dtype=np.float32)
+    peak = float(np.max(np.abs(array))) if array.size else 0.0
+    scale = 1.0 / peak if peak > 1.0 else 1.0
+    stored = np.asarray(array * np.float32(scale), dtype=np.float32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix='.voisolate-', dir=path.parent) as temporary:
+        temporary_path = Path(temporary) / path.name
+        sf.write(temporary_path, stored, sample_rate, format='FLAC', subtype='PCM_24')
+        from mutagen.flac import FLAC
+
+        tags = FLAC(str(temporary_path))
+        tags['VOISOLATE_VERSION'] = PRODUCT_VERSION
+        tags['VOISOLATE_MODE'] = mode.value
+        tags['VOISOLATE_STEM'] = stem
+        tags['VOISOLATE_REFERENCE'] = reference
+        tags.save()
+        AudioOutput.publish(temporary_path, path, overwrite=True)
+    return float(np.max(np.abs(stored))) if stored.size else 0.0
 
 
 class Separator:
@@ -80,44 +186,34 @@ class Separator:
     def __init__(
         self,
         *,
-        mode: SeparationMode | str = SeparationMode.SeparateAndDenoise,
+        mode: SeparationMode | str = SeparationMode.Ensemble,
         references: Sequence[str | Path | ReferenceTracks] = (),
         is_aggressive: bool = False,
+        on_progress: ProgressCallback | None = None,
     ) -> None:
         """
-        処理方式と任意の参照音源を設定する。
+        処理方式、参照音源、進捗通知先を設定する。
 
         Args:
-            mode (SeparationMode | str): 音源分離、音源分離とノイズ除去、ノイズ除去のいずれか
-            references (Sequence[str | Path | ReferenceTracks]): 入力に混ざる曲や BGM の参照音源
-            is_aggressive (bool): 参照減算で、残す声への影響を許容して除去を優先するか
+            mode (SeparationMode | str): 声の抽出に使う処理方式
+            references (Sequence[str | Path | ReferenceTracks]): 先に減算する参照音源
+            is_aggressive (bool): 参照音の除去を優先する強力モードを使うか
+            on_progress (ProgressCallback | None): 工程名と入力名を受け取る進捗通知先
         """
 
-        # 処理方式は公開境界で確認し、以降は対応するモデルだけを選ぶ
         self.mode = SeparationMode(mode)
-        # 保存先の検査で、同時に使用する参照の全ファイルを保護する
         self._reference_paths = tuple(
             Path(path).resolve()
             for reference in references
             for path in (reference.paths if isinstance(reference, ReferenceTracks) else (reference,))
         )
-        # 同じ参照の検索結果を次の入力でも使い、close() で参照ファイルを閉じる
-        self._canceller = Canceller(references, is_aggressive=is_aggressive) if len(references) > 0 else None
-        # モデルは最初の推論で読み、同じ方式の次の入力でも使う
-        self._model: RoformerSeparator | None = None
-        # モデル内部の作業ファイルは、このインスタンスの寿命に合わせて回収する
+        self._canceller = Canceller(references, is_aggressive=is_aggressive) if references else None
+        self._models: dict[RoformerMode, RoformerSeparator] = {}
         self._temporary: TemporaryDirectory[str] | None = None
-        # close() 後は、解放済みモデルを再び使う前にエラーを返す
         self._is_closed = False
+        self._on_progress = on_progress
 
     def __enter__(self) -> Self:
-        """
-        with 文でモデルと参照音源の使用を開始する。
-
-        Returns:
-            Self: この分離器
-        """
-
         return self
 
     def __exit__(
@@ -126,29 +222,21 @@ class Separator:
         exception: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
-        """
-        with 文を抜けるときにモデルと作業ファイルを解放する。
-
-        Args:
-            exception_type (type[BaseException] | None): 発生した例外の型
-            exception (BaseException | None): 発生した例外
-            traceback (TracebackType | None): 例外のトレースバック
-        """
-
         self.close()
 
     def close(self) -> None:
         """モデル、参照音源、一時ファイルを解放する。"""
 
-        if self._model is not None:
-            self._model.release()
-            self._model = None
+        for model in self._models.values():
+            model.release()
+        self._models.clear()
         if self._canceller is not None:
             self._canceller.close()
         if self._temporary is not None:
             self._temporary.cleanup()
             self._temporary = None
         self._is_closed = True
+        gc.collect()
 
     def separate(
         self,
@@ -156,258 +244,339 @@ class Separator:
         sample_rate: int,
         *,
         should_match_input_format: bool = False,
+        stem: Stem | str = Stem.Vocals,
     ) -> SeparationResult:
         """
-        NumPy 波形から声を抽出し、モデルのサンプルレートとチャンネル数で返す。
+        NumPy 波形から声を抽出し、float32 の結果を返す。
 
         Args:
-            audio (Audio): サンプル順の1次元か2次元の float32 波形
-            sample_rate (int): 入力のサンプルレート
-            should_match_input_format (bool): 入力と同じレートとチャンネル数へ変換するか (失われた情報は復元しない)
+            audio (Audio): フレーム数とチャンネル数の2次元波形
+            sample_rate (int): 入力波形のサンプルレート
+            should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
+            stem (Stem | str): 取得する音声の種類
 
         Returns:
-            SeparationResult: 抽出した波形と処理情報
+            SeparationResult: float32 の声とインストを含む処理結果
         """
 
-        # 分離モデルのファイル入力へ接続し、配列でもファイルと同じ処理経路を使う
-        with AudioSource(audio, sample_rate), TemporaryDirectory(prefix='voisolate-array-') as temporary:
-            input_path = Path(temporary) / 'input.wav'
-            output_path = Path(temporary) / 'output.wav'
-            sf.write(input_path, audio, sample_rate, subtype='FLOAT')
-            result = self.separate_file(input_path, output_path, should_match_input_format=should_match_input_format)
-            separated_audio = np.asarray(sf.read(output_path, dtype='float32', always_2d=True)[0], dtype=np.float32)
-            result.audio = separated_audio
-            if audio.ndim == 1 and should_match_input_format is True:
-                result.audio = separated_audio[:, 0]
-            result.output_path = None
-            return result
+        if self._is_closed:
+            raise ValueError('Separator is closed.')
+        array = np.asarray(audio, dtype=np.float32)
+        with TemporaryDirectory(prefix='voisolate-array-') as temporary:
+            source = Path(temporary) / 'input.wav'
+            target = Path(temporary) / 'output.flac'
+            sf.write(source, array, sample_rate, subtype='FLOAT')
+            return self.separate_file(
+                source,
+                target,
+                overwrite=True,
+                should_match_input_format=should_match_input_format,
+                stem=stem,
+            )
 
     def separate_file(
         self,
         input_path: str | Path,
-        output_path: str | Path,
+        output_path: str | Path | None = None,
         *,
         overwrite: bool = False,
         should_match_input_format: bool = False,
-        intermediate_dir: str | Path | None = None,
+        stem: Stem | str = Stem.Vocals,
+        output_dir: str | Path | None = None,
+        keep_intermediate: bool = False,
     ) -> SeparationResult:
         """
-        音声ファイルから声を抽出し、再生時間を保った float32 WAV を保存する。
+        音声ファイルを処理し、24-bit FLAC と専用タグへ保存する。
 
         Args:
-            input_path (str | Path): 処理対象の音声
-            output_path (str | Path): 最終音声の保存先
-            overwrite (bool): 既存の出力ファイルを置き換えるか
-            should_match_input_format (bool): 入力と同じレートとチャンネル数へ変換するか (失われた情報は復元しない)
-            intermediate_dir (str | Path | None): 指定したときだけ、参照減算後や1段目の分離後の音声を保存するディレクトリ
+            input_path (str | Path): 処理対象の音声ファイル
+            output_path (str | Path | None): 明示する FLAC の保存先 (命名規則から決める場合は None)
+            overwrite (bool): 既存の出力を作り直すか
+            should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
+            stem (Stem | str): 保存する音声の種類
+            output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+            keep_intermediate (bool): 各工程の音声も保存するか
 
         Returns:
-            SeparationResult: 保存先と処理情報
+            SeparationResult: 保存先と処理した波形を含む処理結果
         """
 
-        if self._is_closed is True:
+        if self._is_closed:
             raise ValueError('Separator is closed.')
         started_at = time.perf_counter()
         input_path = Path(input_path).resolve()
+        selected_stem = Stem(stem)
+        if self.mode is SeparationMode.Subtract:
+            selected_stem = Stem.Vocals
+        if output_path is None:
+            output_path = output_path_for(input_path, self.mode, selected_stem, output_dir)
         output_path = Path(output_path).resolve()
-        protected_paths = (input_path, *self._reference_paths)
-        self._validate_output(output_path, protected_paths, overwrite)
-        intermediate_paths: dict[str, Path] = {}
-        if intermediate_dir is not None:
-            directory = Path(intermediate_dir).resolve()
-            if self._canceller is not None:
-                intermediate_paths['reference-cancelled'] = directory / 'reference-cancelled.wav'
-            if self.mode == SeparationMode.SeparateAndDenoise:
-                intermediate_paths['separate'] = directory / 'separated.wav'
-            for path in intermediate_paths.values():
-                self._validate_output(path, (*protected_paths, output_path), overwrite)
-        # 音声形式を先に確かめ、元の再生時間を後段の変換まで引き継ぐ
+        protected = (input_path, *self._reference_paths)
+        paired_output = output_path_for(input_path, self.mode, Stem.Inst, output_dir).resolve()
+        effective_overwrite = overwrite or (
+            selected_stem is Stem.Both and (output_path.exists() or paired_output.exists())
+        )
+        self._validate_output(output_path, protected, effective_overwrite)
         with AudioSource(input_path) as source:
-            input_sample_rate, input_frames, input_channels = source.sample_rate, source.frames, source.channels
-        output_path.parent.mkdir(parents=True, exist_ok=True)
+            input_rate, input_frames, input_channels = source.sample_rate, source.frames, source.channels
+        self._progress('decode', input_path.name)
+        cancellation: CancellationResult | None = None
+        reference_applied = False
+        output_audio: Audio
+        output_rate: int
         with TemporaryDirectory(prefix='.voisolate-', dir=output_path.parent) as temporary:
-            working_dir = Path(temporary)
+            work = Path(temporary)
             model_input = input_path
-            cancellation = None
-            intermediate_audio: dict[str, Path] = {}
             if self._canceller is not None:
-                model_input = working_dir / 'reference-cancelled.wav'
+                self._progress('subtract', input_path.name)
+                model_input = work / 'subtracted.wav'
                 cancellation = self._canceller.cancel_file(input_path, model_input)
-                # 一時ファイルへの参照を処理記録へ残さず、実際に保存した場合だけ保存先を記録する
-                cancellation.output_path = intermediate_paths.get('reference-cancelled')
-                intermediate_audio['reference-cancelled'] = model_input
-            final_path = model_input
-            # 2段処理では1段目で音源を分け、残ったかぶりと雑音を2段目で除去する
-            for model_mode in MODELS_BY_MODE[self.mode]:
-                model = self._get_model(model_mode)
-                model_input = final_path
-                final_path = working_dir / f'{model_mode}.wav'
-                model.separate_file(model_input, final_path)
-                intermediate_audio[model_mode] = final_path
-            if should_match_input_format is True:
-                converted_path = working_dir / 'matched.wav'
-                # FFmpeg の変換と長さ調整を使い、端数も入力と同じサンプル数へそろえる
-                subprocess.run(
-                    [
-                        'ffmpeg',
-                        '-v',
-                        'error',
-                        '-nostdin',
-                        '-n',
-                        '-i',
-                        str(final_path),
-                        '-af',
-                        f'aresample={input_sample_rate}:resampler=soxr:precision=28,'
-                        f'apad=whole_len={input_frames},atrim=end_sample={input_frames}',
-                        '-ac',
-                        str(input_channels),
-                        '-c:a',
-                        'pcm_f32le',
-                        str(converted_path),
-                    ],
-                    capture_output=True,
-                    check=True,
-                )
-                final_path = converted_path
-            # 全長をまとめて読み込まず、保存結果のピークと形状を確認する
-            output_peak = 0.0
-            with AudioSource(final_path) as final_audio:
-                for first in range(0, final_audio.frames, final_audio.sample_rate * 30):
-                    chunk = final_audio.read(first, min(final_audio.frames, first + final_audio.sample_rate * 30))
-                    output_peak = max(output_peak, float(np.max(np.abs(chunk))))
-                result = SeparationResult(
-                    mode=self.mode,
-                    model_names=self.get_model_names(self.mode),
-                    input_sample_rate=input_sample_rate,
-                    input_channels=input_channels,
-                    sample_rate=final_audio.sample_rate,
-                    frames=final_audio.frames,
-                    channels=final_audio.channels,
-                    output_peak=output_peak,
-                    elapsed_seconds=time.perf_counter() - started_at,
-                    cancellation=cancellation,
-                    output_path=output_path,
-                )
-            for stage, intermediate_path in intermediate_paths.items():
-                intermediate_path.parent.mkdir(parents=True, exist_ok=True)
-                # 中間音声の保存先が別のファイルシステムでも、同じ保存先内で完成させて反映する
-                with TemporaryDirectory(prefix='.voisolate-', dir=intermediate_path.parent) as intermediate_temporary:
-                    completed_path = Path(intermediate_temporary) / intermediate_path.name
-                    shutil.copyfile(intermediate_audio[stage], completed_path)
-                    AudioOutput.publish(completed_path, intermediate_path, overwrite=overwrite)
-            AudioOutput.publish(final_path, output_path, overwrite=overwrite)
-            return result
+                reference_applied = any(region.status == 'applied' for region in cancellation.regions)
+            if self.mode is SeparationMode.Subtract:
+                if not reference_applied:
+                    raise ValueError('No reference matched; input was skipped.')
+                output_audio, output_rate = _read_audio(model_input)
+                _write_flac(output_path, output_audio, output_rate, self.mode, 'subtracted', 'applied')
+            else:
+                output_audio, output_rate, stages = self._run_models(model_input, work, input_path.name)
+                if should_match_input_format:
+                    output_audio = _match_input_format(output_audio, output_rate, input_rate, input_frames, input_channels)
+                    output_rate = input_rate
+                reference_value = 'applied' if reference_applied else 'none'
+                vocals = output_audio
+                instrumental = _instrumental(input_path, vocals, output_rate)
+                if keep_intermediate:
+                    # 工程番号は参照の有無にかかわらず固定し、ファイル名の昇順が常に同じ工程順になるようにする
+                    # 中間音声のタグにはその工程のモード名を書き、再入力時にどの処理の結果か分かるようにする
+                    intermediate_stages: list[tuple[int, str, Audio]] = []
+                    if reference_applied:
+                        intermediate_stages.append((1, 'subtract', _read_audio(model_input)[0]))
+                    for stage_number, stage_name in ((2, 'separate'), (3, 'denoise')):
+                        if stage_name in stages:
+                            intermediate_stages.append((stage_number, stage_name, stages[stage_name]))
+                    for stage_number, stage_name, stage_audio in intermediate_stages:
+                        _write_flac(
+                            output_path.with_name(f'{input_path.stem}.voisolate-{self.mode.value}.{stage_number}-{stage_name}.flac'),
+                            stage_audio, output_rate, SeparationMode(stage_name), 'vocals', reference_value,
+                        )
+                if selected_stem in (Stem.Vocals, Stem.Both):
+                    _write_flac(output_path, vocals, output_rate, self.mode, 'vocals', reference_value)
+                if selected_stem in (Stem.Inst, Stem.Both):
+                    inst_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir)
+                    self._validate_output(inst_path, protected, effective_overwrite)
+                    _write_flac(inst_path, instrumental, output_rate, self.mode, 'inst', reference_value)
+                if selected_stem is Stem.Inst:
+                    output_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir).resolve()
+                self._progress('save', str(output_path))
+        return SeparationResult(
+            mode=self.mode,
+            model_names=self.get_model_names(self.mode),
+            input_sample_rate=input_rate,
+            input_channels=input_channels,
+            sample_rate=output_rate,
+            frames=len(output_audio),
+            channels=output_audio.shape[1],
+            output_peak=float(np.max(np.abs(output_audio))) if output_audio.size else 0.0,
+            elapsed_seconds=time.perf_counter() - started_at,
+            cancellation=cancellation,
+            output_path=output_path,
+            audio=output_audio,
+            vocals=output_audio if self.mode is not SeparationMode.Subtract else None,
+            instrumental=_instrumental(input_path, output_audio, output_rate) if self.mode is not SeparationMode.Subtract else None,
+            reference_applied=reference_applied,
+        )
+
+    def _run_models(self, source: Path, work: Path, filename: str) -> tuple[Audio, int, dict[str, Audio]]:
+        """モデル出力を読み込み、アンサンブルでは upstream の合成器を使う。"""
+
+        if self.mode is SeparationMode.Separate:
+            self._progress('Big Beta 7', filename)
+            target = work / 'separate.wav'
+            self._separate_model('separate', source, target)
+            audio, rate = _read_audio(target)
+            return audio, rate, {'separate': audio}
+        if self.mode is SeparationMode.Denoise:
+            self._progress('Bleed Suppressor', filename)
+            target = work / 'denoise.wav'
+            self._separate_model('denoise', source, target)
+            audio, rate = _read_audio(target)
+            return audio, rate, {'denoise': audio}
+        self._progress('Big Beta 7', filename)
+        first = work / 'separate.wav'
+        self._separate_model('separate', source, first)
+        self._progress('Bleed Suppressor', filename)
+        second = work / 'denoise.wav'
+        self._separate_model('denoise', source, second)
+        self._progress('ensemble', filename)
+        from audio_separator.separator.ensembler import Ensembler
+
+        first_audio, rate = _read_audio(first)
+        second_audio, second_rate = _read_audio(second)
+        if rate != second_rate:
+            raise RuntimeError('Model outputs have different sample rates.')
+        import logging
+
+        ensembled = Ensembler(logging.getLogger('voisolate.ensemble'), 'min_fft').ensemble([first_audio.T, second_audio.T])
+        if ensembled is None:
+            raise RuntimeError('Ensemble produced no output.')
+        return np.asarray(ensembled.T, dtype=np.float32), rate, {'separate': first_audio, 'denoise': second_audio}
 
     def _get_model(self, mode: RoformerMode) -> RoformerSeparator:
-        """
-        必要なモデルを読み込み、同じモデルを使う次の入力へ再利用する。
-
-        Args:
-            mode (RoformerMode): 単一モデルの処理方式
-
-        Returns:
-            RoformerSeparator: 推論に使えるモデル
-        """
-
-        # 大型モデルは同時に1つだけ保持し、GPU メモリを推論中のモデルへ割り当てる
-        if self._model is not None and self._model.mode != mode:
-            self._model.release()
-            self._model = None
         if self._temporary is None:
             self._temporary = TemporaryDirectory(prefix='voisolate-model-')
-        if self._model is None:
-            self._model = RoformerSeparator(mode, Path(self._temporary.name))
-        return self._model
+        model = self._models.get(mode)
+        if model is None:
+            try:
+                model = RoformerSeparator(mode, Path(self._temporary.name))
+            except RuntimeError as exception:
+                if 'out of memory' not in str(exception).casefold() or not self._models:
+                    raise
+                for waiting in self._models.values():
+                    waiting.move_to('cpu')
+                model = RoformerSeparator(mode, Path(self._temporary.name))
+            self._models[mode] = model
+        return model
+
+    def _separate_model(self, mode: RoformerMode, source: Path, target: Path) -> None:
+        """GPU メモリ不足時に待機中モデルを CPU へ退避して一度だけ再試行する。"""
+
+        model = self._get_model(mode)
+        model.restore_device()
+        try:
+            model.separate_file(source, target)
+        except RuntimeError as exception:
+            if 'out of memory' not in str(exception).casefold() or len(self._models) < 2:
+                raise
+            for waiting_mode, waiting in self._models.items():
+                if waiting_mode != mode:
+                    waiting.move_to('cpu')
+            model.separate_file(source, target)
+
+    def _progress(self, stage: str, filename: str) -> None:
+        if self._on_progress is not None:
+            self._on_progress(stage, filename)
 
     @staticmethod
     def get_model_names(mode: SeparationMode | str) -> tuple[str, ...]:
         """
-        モデルを読み込まずに、処理順のモデル名を返す。
+        指定方式で使うモデル名を返す。
 
         Args:
-            mode (SeparationMode | str): 処理方式
+            mode (SeparationMode | str): 声の抽出に使う処理方式
 
         Returns:
-            tuple[str, ...]: 処理に使うモデルのファイル名
+            tuple[str, ...]: 処理順に並んだモデルファイル名
         """
 
-        return tuple(ROFORMER_MODE_CONFIGS[item].model_name for item in MODELS_BY_MODE[SeparationMode(mode)])
+        selected = SeparationMode(mode)
+        if selected is SeparationMode.Subtract:
+            return ()
+        modes: tuple[RoformerMode, ...] = ('denoise',)
+        if selected is SeparationMode.Separate:
+            modes = ('separate',)
+        elif selected is SeparationMode.Ensemble:
+            modes = ('separate', 'denoise')
+        return tuple(ROFORMER_MODE_CONFIGS[item].model_name for item in modes)
 
     @staticmethod
     def _validate_output(output_path: Path, protected_paths: Sequence[Path], overwrite: bool) -> None:
-        """
-        入力と参照を保護し、出力形式と上書き指定を確認する。
-
-        Args:
-            output_path (Path): 保存先
-            protected_paths (Sequence[Path]): 書き換えてはいけない入力と参照
-            overwrite (bool): 既存の出力ファイルを置き換えるか
-        """
-
-        if output_path in protected_paths or (
-            output_path.exists() and any(path.exists() and output_path.samefile(path) for path in protected_paths)
-        ):
+        if output_path in protected_paths or any(path.exists() and output_path.exists() and output_path.samefile(path) for path in protected_paths):
             raise ValueError('Output must differ from the input and reference files.')
-        if output_path.suffix.lower() != '.wav':
-            raise ValueError('Output must use the .wav extension for float32 WAV audio.')
-        if output_path.exists() and overwrite is False:
+        if output_path.suffix.lower() not in ('.flac', '.wav'):
+            raise ValueError('Output must use the .flac extension.')
+        if output_path.exists() and not overwrite:
             raise FileExistsError(output_path)
+
+
+def _read_audio(path: Path) -> tuple[Audio, int]:
+    audio, sample_rate = sf.read(path, dtype='float32', always_2d=True)
+    return np.asarray(audio, dtype=np.float32), sample_rate
+
+
+def _resample_and_channels(audio: Audio, source_rate: int, target_rate: int, channels: int, frames: int) -> Audio:
+    import soxr
+
+    converted = np.asarray(soxr.resample(audio, source_rate, target_rate), dtype=np.float32)
+    if converted.shape[1] == 1 and channels == 2:
+        converted = np.repeat(converted, 2, axis=1)
+    elif converted.shape[1] > channels:
+        converted = converted[:, :channels]
+    elif converted.shape[1] < channels:
+        converted = np.pad(converted, ((0, 0), (0, channels - converted.shape[1])))
+    if len(converted) < frames:
+        converted = np.pad(converted, ((0, frames - len(converted)), (0, 0)))
+    return converted[:frames]
+
+
+def _match_input_format(audio: Audio, source_rate: int, target_rate: int, frames: int, channels: int) -> Audio:
+    return _resample_and_channels(audio, source_rate, target_rate, channels, frames)
+
+
+def _instrumental(input_path: Path, vocals: Audio, sample_rate: int) -> Audio:
+    original, original_rate = _read_audio(input_path)
+    if original_rate != sample_rate or original.shape != vocals.shape:
+        original = _resample_and_channels(original, original_rate, sample_rate, vocals.shape[1], vocals.shape[0])
+    return np.asarray(original - vocals, dtype=np.float32)
 
 
 def separate(
     audio: Audio,
     sample_rate: int,
     *,
-    mode: SeparationMode | str = SeparationMode.SeparateAndDenoise,
+    mode: SeparationMode | str = SeparationMode.Ensemble,
     references: Sequence[str | Path | ReferenceTracks] = (),
     is_aggressive: bool = False,
     should_match_input_format: bool = False,
+    stem: Stem | str = Stem.Vocals,
 ) -> SeparationResult:
     """
-    NumPy 波形から声を抽出し、モデルと参照音源を解放して結果を返す。
+    NumPy 波形を1回処理し、float32 の声とインストを返す。
 
     Args:
-        audio (Audio): サンプル順の float32 波形
-        sample_rate (int): 入力のサンプルレート
-        mode (SeparationMode | str): 声の抽出方式
-        references (Sequence[str | Path | ReferenceTracks]): 入力に混ざる曲や BGM の参照音源
-        is_aggressive (bool): 参照減算で、残す声への影響を許容して除去を優先するか
-        should_match_input_format (bool): 入力と同じレートとチャンネル数へ変換するか
+        audio (Audio): フレーム数とチャンネル数の2次元波形
+        sample_rate (int): 入力波形のサンプルレート
+        mode (SeparationMode | str): 声の抽出に使う処理方式
+        references (Sequence[str | Path | ReferenceTracks]): 先に減算する参照音源
+        is_aggressive (bool): 参照音の除去を優先する強力モードを使うか
+        should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
+        stem (Stem | str): 取得する音声の種類
 
     Returns:
-        SeparationResult: 抽出した波形と処理情報
+        SeparationResult: float32 の声とインストを含む処理結果
     """
 
     with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
-        return separator.separate(audio, sample_rate, should_match_input_format=should_match_input_format)
+        return separator.separate(audio, sample_rate, should_match_input_format=should_match_input_format, stem=stem)
 
 
 def separate_file(
     input_path: str | Path,
-    output_path: str | Path,
+    output_path: str | Path | None = None,
     *,
-    mode: SeparationMode | str = SeparationMode.SeparateAndDenoise,
+    mode: SeparationMode | str = SeparationMode.Ensemble,
     references: Sequence[str | Path | ReferenceTracks] = (),
     is_aggressive: bool = False,
     overwrite: bool = False,
     should_match_input_format: bool = False,
-    intermediate_dir: str | Path | None = None,
+    stem: Stem | str = Stem.Vocals,
+    output_dir: str | Path | None = None,
 ) -> SeparationResult:
     """
-    音声ファイルから声を抽出し、最終音声と処理情報を返す。
+    音声ファイルを1回処理し、24-bit FLAC とタグを保存する。
 
     Args:
-        input_path (str | Path): 処理対象の音声
-        output_path (str | Path): 最終音声を保存する WAV
-        mode (SeparationMode | str): 声の抽出方式
-        references (Sequence[str | Path | ReferenceTracks]): 入力に混ざる曲や BGM の参照音源
-        is_aggressive (bool): 参照減算で、残す声への影響を許容して除去を優先するか
-        overwrite (bool): 既存の出力ファイルを置き換えるか
-        should_match_input_format (bool): 入力と同じレートとチャンネル数へ変換するか
-        intermediate_dir (str | Path | None): 指定したときだけ中間音声も保存するディレクトリ
+        input_path (str | Path): 処理対象の音声ファイル
+        output_path (str | Path | None): 明示する FLAC の保存先 (命名規則から決める場合は None)
+        mode (SeparationMode | str): 声の抽出に使う処理方式
+        references (Sequence[str | Path | ReferenceTracks]): 先に減算する参照音源
+        is_aggressive (bool): 参照音の除去を優先する強力モードを使うか
+        overwrite (bool): 既存の出力を作り直すか
+        should_match_input_format (bool): 入力のサンプレートとチャンネル数へ戻すか
+        stem (Stem | str): 保存する音声の種類
+        output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
 
     Returns:
-        SeparationResult: 保存先と処理情報
+        SeparationResult: 保存先と処理した波形を含む処理結果
     """
 
     with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
@@ -416,5 +585,6 @@ def separate_file(
             output_path,
             overwrite=overwrite,
             should_match_input_format=should_match_input_format,
-            intermediate_dir=intermediate_dir,
+            stem=stem,
+            output_dir=output_dir,
         )

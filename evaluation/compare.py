@@ -12,7 +12,6 @@ import numpy as np
 from evaluation.metrics import AudioMetrics
 from evaluation.report import EvaluationReport
 from voisolate import Canceller
-from voisolate.canceller import ALGORITHM_REVISION
 
 
 class CandidateComparison:
@@ -60,7 +59,6 @@ class CandidateComparison:
                         metadata = json.loads(metadata_path.read_text())
                         if (
                             metadata['filter_taps'] != filter_taps
-                            or metadata['algorithm_revision'] != ALGORITHM_REVISION
                             or metadata['evaluation_revision'] != AudioMetrics.REVISION
                         ):
                             raise ValueError(

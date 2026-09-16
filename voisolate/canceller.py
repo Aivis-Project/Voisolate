@@ -120,7 +120,6 @@ class CancellationResult:
     estimated_reference_energy_ratio: float | None
     elapsed_seconds: float
     regions: list[Region] = field(default_factory=list)
-    algorithm_revision: str = ALGORITHM_REVISION
     filter_taps: int = 64
     audio: Audio | None = None
     output_path: Path | None = None
@@ -142,7 +141,6 @@ class CancellationResult:
             'output_peak': self.output_peak,
             'estimated_reference_energy_ratio': self.estimated_reference_energy_ratio,
             'elapsed_seconds': self.elapsed_seconds,
-            'algorithm_revision': self.algorithm_revision,
             'filter_taps': self.filter_taps,
             'is_aggressive': self.is_aggressive,
             'output_path': str(self.output_path) if self.output_path is not None else None,

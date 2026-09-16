@@ -2,7 +2,17 @@
 
 from voisolate.audio import ReferenceTracks
 from voisolate.canceller import CancellationResult, Canceller, Region, cancel, cancel_file
-from voisolate.separator import SeparationMode, SeparationResult, Separator, separate, separate_file
+from voisolate.separator import (
+    SeparationMode,
+    SeparationResult,
+    Separator,
+    Stem,
+    is_processed_audio,
+    output_path_for,
+    read_voisolate_tags,
+    separate,
+    separate_file,
+)
 
 
 __all__ = [
@@ -13,8 +23,12 @@ __all__ = [
     'SeparationMode',
     'SeparationResult',
     'Separator',
+    'Stem',
     'cancel',
     'cancel_file',
+    'is_processed_audio',
+    'output_path_for',
+    'read_voisolate_tags',
     'separate',
     'separate_file',
 ]

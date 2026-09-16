@@ -1,6 +1,6 @@
 [project]
 name = "voisolate"
-version = "0.1.0"
+version = "1.0.0"
 description = "Voice extraction with optional reference-guided audio cancellation"
 readme = "Readme.md"
 license = "MIT"
@@ -12,6 +12,7 @@ dependencies = [
     "audioread>=3.1.0",
     "huggingface-hub>=0.34.0",
     "joblib>=1.6.0,<2.0.0",
+    "mutagen>=1.47.0,<2.0.0",
     "numpy>=2.2.0",
     "scipy>=1.15.0",
     "soundfile",
