@@ -138,13 +138,14 @@ class ReferenceMixing:
                         [group * envelopes[:, index, None] for index, group in enumerate(reference_groups)], axis=1
                     ).T
                 ).transpose(1, 2, 0)
+                # 音色係数を更新する間は参照スペクトルが共通なので、複素共役の転置を一度だけ求める
+                reference_transposed = np.conj(gain_reference).transpose(0, 2, 1)
                 for _ in range(3):
                     estimated = gain_reference @ filters
                     error = np.sum(np.abs(target_spectrum - estimated) ** 2, axis=-1)
                     error_floor = np.maximum(np.median(error, axis=1, keepdims=True) * 0.01, 1e-14)
                     weights = 1 / np.sqrt(np.maximum(error, error_floor))
                     # 周波数ごとの行列積にまとめ、多チャンネル参照の積和を効率よく計算する
-                    reference_transposed = np.conj(gain_reference).transpose(0, 2, 1)
                     covariance = reference_transposed @ (gain_reference * weights[:, :, None])
                     cross = reference_transposed @ (target_spectrum * weights[:, :, None])
                     regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
@@ -169,14 +170,14 @@ class ReferenceMixing:
                 axis=-1,
             )
             target_channels = target_spectrum.transpose(2, 0, 1)
+            # 音量の反復更新では補正済みスペクトルが共通なので、複素共役を一度だけ求める
+            corrected_conjugate = np.conj(corrected_spectrum)
             for _ in range(5):
                 error = np.abs(target_channels - np.sum(corrected_spectrum * gains, axis=-1)) ** 2
                 error_floor = np.maximum(np.median(error, axis=2, keepdims=True) * 0.01, 1e-14)
                 weights = 1 / np.sqrt(np.maximum(error, error_floor))
-                covariance = np.real(
-                    np.einsum('cfti,cftj,cft->tij', np.conj(corrected_spectrum), corrected_spectrum, weights)
-                )
-                cross = np.real(np.einsum('cfti,cft,cft->ti', np.conj(corrected_spectrum), target_channels, weights))
+                covariance = np.real(np.einsum('cfti,cftj,cft->tij', corrected_conjugate, corrected_spectrum, weights))
+                cross = np.real(np.einsum('cfti,cft,cft->ti', corrected_conjugate, target_channels, weights))
                 # 狭い帯域では別の声との偶然の一致が増えるため、通常は約139msを観測する
                 ## 強力モードは約32msへ短くし、残す声への影響を許容して速い変化にも追従する
                 gain_frames = 3 if is_aggressive is True else 13
