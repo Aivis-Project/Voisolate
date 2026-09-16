@@ -18,7 +18,14 @@ class ReferenceMixing:
     """
 
     @staticmethod
-    def fit(target: Audio, references: list[Audio], sample_rate: int, *, is_aggressive: bool = False) -> Audio:
+    def fit(
+        target: Audio,
+        references: list[Audio],
+        sample_rate: int,
+        *,
+        is_aggressive: bool = False,
+        _max_workers: int | None = None,
+    ) -> Audio:
         """
         周波数成分ごとに、各参照の音色と時間変化する音量を推定する。
 
@@ -27,6 +34,7 @@ class ReferenceMixing:
             references (list[Audio]): 入力と同じ長さへ整列した参照群 (チャンネル数は参照ごとに異なってよい)
             sample_rate (int): 全波形に共通するサンプルレート
             is_aggressive (bool): 短い音量変化と広い音色差への追従を優先するか
+            _max_workers (int | None): Canceller が処理全体の並列度に合わせるための周波数成分の上限
 
         Returns:
             Audio: 全参照から推定した減算成分 (全参照が0のサンプルは0)
@@ -34,6 +42,8 @@ class ReferenceMixing:
 
         if len(references) == 0 or any(len(reference) != len(target) for reference in references):
             raise ValueError('At least one aligned reference with the same length as the target is required.')
+        if _max_workers is not None and _max_workers < 1:
+            raise ValueError('At least one worker is required.')
         # 入力と参照を同じ相補成分に分け、低音と高音で異なる混合比を別々に推定する
         ## 各成分の和を元波形へ一致させ、分割前の音量と位相を保つ
         target_bands = ReferenceMixing._split_bands(target, sample_rate)
@@ -56,7 +66,7 @@ class ReferenceMixing:
 
         # 成分間に依存がない計算だけを並行し、加算の順番は常に周波数順へ固定する
         result = np.zeros_like(target)
-        with ThreadPoolExecutor(max_workers=len(target_bands)) as executor:
+        with ThreadPoolExecutor(max_workers=min(len(target_bands), _max_workers or len(target_bands))) as executor:
             for prediction in executor.map(fit_band, range(len(target_bands))):
                 result += prediction
         # 参照の適用範囲の外に伸びたフィルターの裾を0へ戻す

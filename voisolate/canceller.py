@@ -1,6 +1,8 @@
 """参照検索から減算までをまとめ、波形と処理区間を返す公開 API。"""
 
+import os
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
@@ -11,6 +13,7 @@ from typing import Any, Literal, Self
 
 import numpy as np
 import soundfile as sf
+from joblib.externals.loky import Future, ProcessPoolExecutor
 
 from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.filtering import ReferenceFilter
@@ -20,6 +23,58 @@ from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
 ALGORITHM_REVISION = '2026-09-15.17'
+
+
+def _estimate_window(
+    target: Audio,
+    aligned: Audio,
+    separate: list[Audio] | None,
+    sample_rate: int,
+    is_aggressive: bool,
+    filter_taps: int,
+    band_workers: int,
+) -> Audio:
+    """
+    読み出し済みの1窓から減算成分を推定し、ファイルハンドルを持たない並列処理単位にする。
+
+    Args:
+        target (Audio): 入力窓の波形
+        aligned (Audio): 入力へ整列した参照波形
+        separate (list[Audio] | None): 参照位置ごとに分けた波形 (単一位置なら省略)
+        sample_rate (int): 全波形に共通するサンプルレート
+        is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
+        filter_taps (int): 複数位置の配合率を求める区間長の基準サンプル数
+        band_workers (int): 同時に推定する周波数成分の上限
+
+    Returns:
+        Audio: 入力窓から減算する参照成分
+    """
+
+    # チャンネル数が異なる参照は、全チャンネルを使って音色と音量を一緒に推定する
+    ## 通常モードでは音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
+    ## 強力モードでは同じチャンネル数の単一参照も帯域ごとに推定する
+    if aligned.shape[1] != target.shape[1] or is_aggressive is True:
+        prediction = ReferenceMixing.fit(
+            target,
+            [aligned],
+            sample_rate,
+            is_aggressive=is_aggressive,
+            _max_workers=band_workers,
+        )
+    else:
+        prediction = ReferenceFilter.refine(target, aligned, sample_rate)
+    # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
+    ## 対応を確認した位置は主声の大きさにかかわらず保持し、参照ごとの寄与を推定する
+    if separate is not None:
+        multiple = ReferenceMixing.fit(
+            target,
+            separate,
+            sample_rate,
+            is_aggressive=is_aggressive,
+            _max_workers=band_workers,
+        )
+        prediction = ReferenceMixing.blend(target, prediction, multiple, sample_rate, filter_taps)
+    return prediction
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,134 +401,191 @@ class Canceller:
         window_length = source.sample_rate * 5
         hop_length = max(1, round(source.sample_rate * 2.5))
         left_context = self.filter_taps - 1 - self.filter_taps // 2
-        # シーンのない範囲も同じサンプル位置へ出力し、出力長と元波形のピークを保持する
-        for scene_index, scene in enumerate(scenes):
-            if emitted < scene.start_sample:
-                regions.append(Region(emitted, scene.start_sample, 'skipped', 'no_reference_match'))
-                for first in range(emitted, scene.start_sample, window_length):
-                    emit(source.read(first, min(scene.start_sample, first + window_length)))
-            correction = np.zeros((window_length, source.channels), dtype=np.float32)
-            weights = np.zeros(window_length, dtype=np.float32)
-            match_input_energy = np.zeros(len(scene.matches), dtype=np.float64)
-            match_removed_energy = np.zeros(len(scene.matches), dtype=np.float64)
-            reference_positions = dict.fromkeys(
-                (match.reference_index, match.offset_seconds, match.rate_ratio) for match in scene.matches
+        window_count = sum(
+            1
+            + max(
+                0,
+                (scene.stop_sample - scene.start_sample - window_length + hop_length - 1) // hop_length,
             )
-            for first in range(scene.start_sample, scene.stop_sample, hop_length):
-                stop = min(scene.stop_sample, first + window_length)
-                target = source.read(first, stop)
-                aligned = TimelineAlignment.sample(
-                    scene,
-                    self._references,
-                    first - left_context,
-                    stop + self.filter_taps // 2,
-                    source.sample_rate,
+            for scene in scenes
+        )
+        available_cpus = os.process_cpu_count() or 1
+        process_workers = min(3, window_count, max(1, available_cpus // 4))
+        band_workers = (
+            min(4, max(1, available_cpus // process_workers)) if process_workers > 1 else min(8, available_cpus)
+        )
+        # 複数の窓があるときだけ子プロセスを使い、短い入力では起動時間とメモリの増加を避ける
+        ## loky は呼び出し元の main ガードを必要としないため、スクリプトや Notebook からのライブラリ利用を保てる
+        executor = ProcessPoolExecutor(max_workers=process_workers) if process_workers > 1 else None
+        # シーンのない範囲も同じサンプル位置へ出力し、出力長と元波形のピークを保持する
+        try:
+            for scene_index, scene in enumerate(scenes):
+                if emitted < scene.start_sample:
+                    regions.append(Region(emitted, scene.start_sample, 'skipped', 'no_reference_match'))
+                    for first in range(emitted, scene.start_sample, window_length):
+                        emit(source.read(first, min(scene.start_sample, first + window_length)))
+                correction = np.zeros((window_length, source.channels), dtype=np.float32)
+                weights = np.zeros(window_length, dtype=np.float32)
+                match_input_energy = np.zeros(len(scene.matches), dtype=np.float64)
+                match_removed_energy = np.zeros(len(scene.matches), dtype=np.float64)
+                reference_positions = dict.fromkeys(
+                    (match.reference_index, match.offset_seconds, match.rate_ratio) for match in scene.matches
                 )
-                # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
-                ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
-                prediction = aligned[left_context : left_context + len(target)]
-                # チャンネル数が異なる参照は、全チャンネルを使って音色と音量を一緒に推定する
-                ## 通常モードでは音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
-                ## 強力モードでは同じチャンネル数の単一参照も帯域ごとに推定する
-                if prediction.shape[1] != target.shape[1] or self.is_aggressive is True:
-                    prediction = ReferenceMixing.fit(
-                        target, [prediction], source.sample_rate, is_aggressive=self.is_aggressive
+
+                def apply_window(first: int, stop: int, target: Audio, prediction: Audio) -> None:
+                    """
+                    推定済みの窓を元の順番で重ね、確定した前半を出力する。
+
+                    Args:
+                        first (int): 入力窓の開始サンプル
+                        stop (int): 入力窓の終了サンプル
+                        target (Audio): 入力窓の波形
+                        prediction (Audio): 入力窓から減算する参照成分
+                    """
+
+                    # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
+                    weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
+                    if first == scene.start_sample:
+                        weight[:hop_length] = 1
+                    is_last = stop == scene.stop_sample
+                    if is_last is True:
+                        weight[-hop_length:] = 1
+                    # 同じ時刻の推定を残留量で重み付けし、よく一致した側の減算量を優先する
+                    weight *= ReferenceFilter.overlap_weights(target, prediction, source.sample_rate)
+                    weights[: len(target)] += weight
+                    correction[: len(target)] += prediction * weight[:, None]
+                    emit_length = len(target) if is_last is True else hop_length
+                    removed = np.divide(
+                        correction[:emit_length], np.maximum(weights[:emit_length, None], np.float32(1e-12))
                     )
-                else:
-                    prediction = ReferenceFilter.refine(target, prediction, source.sample_rate)
-                # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
-                ## 対応を確認した位置は主声の大きさにかかわらず保持し、参照ごとの寄与を推定する
-                if len(reference_positions) > 1:
-                    separate = TimelineAlignment.sample(
+                    # 参照の有無が変わる端だけを短く接続し、隣接するシーンの切り替えでは減算を続ける
+                    positions = np.arange(first, first + emit_length)
+                    fade_length = min(round(source.sample_rate * 0.01), (scene.stop_sample - scene.start_sample) // 2)
+                    if fade_length > 0:
+                        previous_stop = scenes[scene_index - 1].stop_sample if scene_index > 0 else 0
+                        next_start = (
+                            scenes[scene_index + 1].start_sample if scene_index + 1 < len(scenes) else source.frames
+                        )
+                        if scene.start_sample > previous_stop:
+                            removed *= np.clip((positions - scene.start_sample) / fade_length, 0, 1)[:, None]
+                        if scene.stop_sample < next_start:
+                            removed *= np.clip((scene.stop_sample - 1 - positions) / fade_length, 0, 1)[:, None]
+                    # 確定した減算波形を対応区間ごとに集計し、処理記録にも実際の減算量を残す
+                    for match_index, match in enumerate(scene.matches):
+                        start = max(first, match.start_sample) - first
+                        last = min(first + emit_length, match.stop_sample) - first
+                        if last > start:
+                            match_input_energy[match_index] += np.sum(target[start:last].astype(np.float64) ** 2)
+                            match_removed_energy[match_index] += np.sum(removed[start:last].astype(np.float64) ** 2)
+                    emit(target[:emit_length], removed)
+                    if is_last is False:
+                        # 重なる後半の推定だけを保持し、長いシーンでも作業波形の大きさを一定にする
+                        correction[:-hop_length] = correction[hop_length:]
+                        correction[-hop_length:] = 0
+                        weights[:-hop_length] = weights[hop_length:]
+                        weights[-hop_length:] = 0
+
+                pending: deque[tuple[int, int, Audio, Future]] = deque()
+                for first in range(scene.start_sample, scene.stop_sample, hop_length):
+                    stop = min(scene.stop_sample, first + window_length)
+                    target = source.read(first, stop)
+                    aligned = TimelineAlignment.sample(
                         scene,
                         self._references,
                         first - left_context,
                         stop + self.filter_taps // 2,
                         source.sample_rate,
-                        should_separate_positions=True,
-                    )[left_context : left_context + len(target)]
-                    channels = self._references[scene.matches[0].reference_index].channels
-                    multiple = ReferenceMixing.fit(
-                        target,
-                        [separate[:, index : index + channels] for index in range(0, separate.shape[1], channels)],
-                        source.sample_rate,
-                        is_aggressive=self.is_aggressive,
                     )
-                    prediction = ReferenceMixing.blend(
-                        target, prediction, multiple, source.sample_rate, self.filter_taps
-                    )
-                # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
-                weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
-                if first == scene.start_sample:
-                    weight[:hop_length] = 1
-                is_last = stop == scene.stop_sample
-                if is_last is True:
-                    weight[-hop_length:] = 1
-                # 同じ時刻の推定を残留量で重み付けし、よく一致した側の減算量を優先する
-                weight *= ReferenceFilter.overlap_weights(target, prediction, source.sample_rate)
-                weights[: len(target)] += weight
-                correction[: len(target)] += prediction * weight[:, None]
-                emit_length = len(target) if is_last is True else hop_length
-                removed = np.divide(
-                    correction[:emit_length], np.maximum(weights[:emit_length, None], np.float32(1e-12))
-                )
-                # 参照の有無が変わる端だけを短く接続し、隣接するシーンの切り替えでは減算を続ける
-                positions = np.arange(first, first + emit_length)
-                fade_length = min(round(source.sample_rate * 0.01), (scene.stop_sample - scene.start_sample) // 2)
-                if fade_length > 0:
-                    previous_stop = scenes[scene_index - 1].stop_sample if scene_index > 0 else 0
-                    next_start = (
-                        scenes[scene_index + 1].start_sample if scene_index + 1 < len(scenes) else source.frames
-                    )
-                    if scene.start_sample > previous_stop:
-                        removed *= np.clip((positions - scene.start_sample) / fade_length, 0, 1)[:, None]
-                    if scene.stop_sample < next_start:
-                        removed *= np.clip((scene.stop_sample - 1 - positions) / fade_length, 0, 1)[:, None]
-                # 確定した減算波形を対応区間ごとに集計し、処理記録にも実際の減算量を残す
-                for match_index, match in enumerate(scene.matches):
-                    start = max(first, match.start_sample) - first
-                    last = min(first + emit_length, match.stop_sample) - first
-                    if last > start:
-                        match_input_energy[match_index] += np.sum(target[start:last].astype(np.float64) ** 2)
-                        match_removed_energy[match_index] += np.sum(removed[start:last].astype(np.float64) ** 2)
-                emit(target[:emit_length], removed)
-                if is_last is True:
-                    break
-                # 重なる後半の推定だけを保持し、長いシーンでも作業波形の大きさを一定にする
-                correction[:-hop_length] = correction[hop_length:]
-                correction[-hop_length:] = 0
-                weights[:-hop_length] = weights[hop_length:]
-                weights[-hop_length:] = 0
-            # 細かな時刻調整も実際の参照位置として記録し、適用範囲に途切れがないことを示す
-            for match_index, match in enumerate(scene.matches):
-                regions.append(
-                    Region(
-                        match.start_sample,
-                        match.stop_sample,
-                        'applied',
-                        'scene_correspondence',
-                        reference=reference_names[match.reference_index],
-                        reference_start_seconds=match.offset_seconds
-                        + match.start_sample / source.sample_rate * match.rate_ratio,
-                        rate_ratio=match.rate_ratio,
-                        alternatives=tuple(
-                            ReferenceMatch(
-                                reference_names[reference_index],
-                                offset + match.start_sample / source.sample_rate * ratio,
-                                ratio,
+                    # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
+                    ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
+                    aligned = aligned[left_context : left_context + len(target)]
+                    separate: list[Audio] | None = None
+                    if len(reference_positions) > 1:
+                        separated = TimelineAlignment.sample(
+                            scene,
+                            self._references,
+                            first - left_context,
+                            stop + self.filter_taps // 2,
+                            source.sample_rate,
+                            should_separate_positions=True,
+                        )[left_context : left_context + len(target)]
+                        channels = self._references[scene.matches[0].reference_index].channels
+                        separate = [
+                            separated[:, index : index + channels] for index in range(0, separated.shape[1], channels)
+                        ]
+                    if executor is None:
+                        prediction = _estimate_window(
+                            target,
+                            aligned,
+                            separate,
+                            source.sample_rate,
+                            self.is_aggressive,
+                            self.filter_taps,
+                            band_workers,
+                        )
+                        apply_window(first, stop, target, prediction)
+                    else:
+                        # 送信待ちの配列も含めて最大ワーカー数に抑え、長い入力でも使用メモリを一定にする
+                        pending.append(
+                            (
+                                first,
+                                stop,
+                                target,
+                                executor.submit(
+                                    _estimate_window,
+                                    target,
+                                    aligned,
+                                    separate,
+                                    source.sample_rate,
+                                    self.is_aggressive,
+                                    self.filter_taps,
+                                    band_workers,
+                                ),
                             )
-                            for reference_index, offset, ratio in reference_positions
-                            if (reference_index, offset, ratio)
-                            != (match.reference_index, match.offset_seconds, match.rate_ratio)
-                        ),
-                        estimated_reference_energy_ratio=(
-                            float(match_removed_energy[match_index] / match_input_energy[match_index])
-                            if match_input_energy[match_index] > 0
-                            else 0.0
-                        ),
-                        applied_ranges=((match.start_sample, match.stop_sample),),
+                        )
+                        if len(pending) == process_workers:
+                            pending_first, pending_stop, pending_target, future = pending.popleft()
+                            apply_window(pending_first, pending_stop, pending_target, future.result())
+                    # 末尾を含む窓より後ろは同じサンプルを再度処理するため、最初の末尾窓で止める
+                    if stop == scene.stop_sample:
+                        break
+                # 完了順にかかわらず送信順で回収し、浮動小数点の加算順と出力順を保つ
+                while len(pending) > 0:
+                    pending_first, pending_stop, pending_target, future = pending.popleft()
+                    apply_window(pending_first, pending_stop, pending_target, future.result())
+                # 細かな時刻調整も実際の参照位置として記録し、適用範囲に途切れがないことを示す
+                for match_index, match in enumerate(scene.matches):
+                    regions.append(
+                        Region(
+                            match.start_sample,
+                            match.stop_sample,
+                            'applied',
+                            'scene_correspondence',
+                            reference=reference_names[match.reference_index],
+                            reference_start_seconds=match.offset_seconds
+                            + match.start_sample / source.sample_rate * match.rate_ratio,
+                            rate_ratio=match.rate_ratio,
+                            alternatives=tuple(
+                                ReferenceMatch(
+                                    reference_names[reference_index],
+                                    offset + match.start_sample / source.sample_rate * ratio,
+                                    ratio,
+                                )
+                                for reference_index, offset, ratio in reference_positions
+                                if (reference_index, offset, ratio)
+                                != (match.reference_index, match.offset_seconds, match.rate_ratio)
+                            ),
+                            estimated_reference_energy_ratio=(
+                                float(match_removed_energy[match_index] / match_input_energy[match_index])
+                                if match_input_energy[match_index] > 0
+                                else 0.0
+                            ),
+                            applied_ranges=((match.start_sample, match.stop_sample),),
+                        )
                     )
-                )
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True, kill_workers=True)
         if emitted < source.frames:
             reason = 'no_references' if self._index is None else 'no_reference_match'
             regions.append(Region(emitted, source.frames, 'skipped', reason))

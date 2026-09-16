@@ -11,6 +11,7 @@ dependencies = [
     # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれない
     "audioread>=3.1.0",
     "huggingface-hub>=0.34.0",
+    "joblib>=1.6.0,<2.0.0",
     "numpy>=2.2.0",
     "scipy>=1.15.0",
     "soundfile",
