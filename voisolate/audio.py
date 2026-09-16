@@ -1,6 +1,8 @@
 """元のサンプル配置を保ちながら、音声を必要な区間だけ読み出す。"""
 
 import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import TracebackType
@@ -15,17 +17,29 @@ from numpy.typing import NDArray
 type Audio = NDArray[np.float32]
 
 
+@dataclass(frozen=True, slots=True)
+class ReferenceTracks:
+    """
+    同じ時刻から始まる複数の音声を、全チャンネルを併用する1つの参照として指定する。
+
+    ステレオ版とサラウンド版など、同じ内容で時刻がそろった音声を指定します。
+    サンプルレートは先頭の音声に合わせ、再生時間は最も短い音声に合わせます。
+    """
+
+    paths: Sequence[str | Path]
+
+
 class AudioSource:
     """
     ファイルと NumPy 波形に、区間読み出しと一時デコードの処理を提供する。
     """
 
-    def __init__(self, source: str | Path | Audio, sample_rate: int | None = None) -> None:
+    def __init__(self, source: str | Path | Audio | ReferenceTracks, sample_rate: int | None = None) -> None:
         """
         音声を開き、形状とサンプルレートを確認する。
 
         Args:
-            source (str | Path | Audio): 音声ファイル、またはサンプル順の1次元か2次元の float32 波形
+            source (str | Path | Audio | ReferenceTracks): 音声ファイル、float32 波形、または時刻がそろった複数の参照音声
             sample_rate (int | None): NumPy 波形のサンプルレート (ファイルでは指定不要)
         """
 
@@ -37,7 +51,24 @@ class AudioSource:
         self._temporary: TemporaryDirectory[str] | None = None
         # ファイル由来の結果に、呼び出し元が指定した参照の所在を付ける
         self.path: Path | None = None
-        if isinstance(source, np.ndarray):
+        # 複数トラックを指定したときは、read() で必要な区間だけ読み、close() でまとめて閉じる
+        self._tracks: list[AudioSource] = []
+        # 保存先の検査では、同時に使う参照の全ファイルを上書きから保護する
+        self.paths: tuple[Path, ...] = ()
+        if isinstance(source, ReferenceTracks):
+            if len(source.paths) < 2:
+                raise ValueError('ReferenceTracks requires at least two time-aligned audio files.')
+            try:
+                for path in source.paths:
+                    self._tracks.append(AudioSource(path))
+                self.sample_rate = self._tracks[0].sample_rate
+                self.frames = min(round(track.frames * self.sample_rate / track.sample_rate) for track in self._tracks)
+                self.channels = sum(track.channels for track in self._tracks)
+                self.paths = tuple(path for track in self._tracks for path in track.paths)
+            except BaseException:
+                self.close()
+                raise
+        elif isinstance(source, np.ndarray):
             if sample_rate is None or sample_rate < 8000:
                 raise ValueError('A sample rate of at least 8000 Hz is required for array input.')
             if source.ndim not in (1, 2) or len(source) == 0:
@@ -53,6 +84,7 @@ class AudioSource:
             self.channels = array.shape[1]
         else:
             self.path = Path(source).resolve()
+            self.paths = (self.path,)
             if self.path.is_file() is False:
                 raise FileNotFoundError(self.path)
             try:
@@ -124,6 +156,9 @@ class AudioSource:
         開いているファイルと、このソースが作った一時波形を解放する。
         """
 
+        for track in self._tracks:
+            track.close()
+        self._tracks.clear()
         if self._file is not None:
             self._file.close()
             self._file = None
@@ -151,7 +186,15 @@ class AudioSource:
         if source_stop <= source_start:
             return output
         # ファイルを開いたまま必要な範囲だけ読むため、長尺入力でも波形を常駐させない
-        if self._array is not None:
+        if len(self._tracks) > 0:
+            chunk = np.concatenate(
+                [
+                    track.read_resampled(source_start / self.sample_rate, source_stop - source_start, self.sample_rate)
+                    for track in self._tracks
+                ],
+                axis=1,
+            )
+        elif self._array is not None:
             chunk = self._array[source_start:source_stop]
         elif self._file is not None:
             # Vorbis は連続したシークでデコーダーの残りが混ざるため、先頭へ戻してから目的位置へ進む

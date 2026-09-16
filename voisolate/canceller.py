@@ -15,7 +15,7 @@ from typing import Any, Literal, Self
 import numpy as np
 import soundfile as sf
 
-from voisolate.audio import Audio, AudioSource
+from voisolate.audio import Audio, AudioSource, ReferenceTracks
 from voisolate.filtering import ReferenceFilter
 from voisolate.matching import ReferenceIndex
 from voisolate.mixing import ReferenceMixing
@@ -31,7 +31,7 @@ class ReferenceMatch:
     同じ区間の候補として残す、参照ファイルごとの時間対応。
     """
 
-    reference: str
+    reference: str | tuple[str, ...]
     start_seconds: float
     rate_ratio: float
 
@@ -46,7 +46,7 @@ class Region:
     stop_sample: int
     status: Literal['applied', 'skipped']
     reason: str
-    reference: str | None = None
+    reference: str | tuple[str, ...] | None = None
     reference_start_seconds: float | None = None
     rate_ratio: float | None = None
     alternatives: tuple[ReferenceMatch, ...] = ()
@@ -104,7 +104,11 @@ class Canceller:
     """
 
     def __init__(
-        self, references: Sequence[str | Path] = (), *, filter_taps: int = 64, is_aggressive: bool = False
+        self,
+        references: Sequence[str | Path | ReferenceTracks] = (),
+        *,
+        filter_taps: int = 64,
+        is_aggressive: bool = False,
     ) -> None:
         """
         参照音声を開き、参照位置の配合を推定する区間長の基準を設定する。
@@ -113,7 +117,7 @@ class Canceller:
         音色補正の長さはサンプルレートに応じて内部で決まります。通常は既定値を使います。
 
         Args:
-            references (Sequence[str | Path]): 検索対象の参照ファイル (空なら入力をそのまま返す)
+            references (Sequence[str | Path | ReferenceTracks]): 検索対象の参照ファイル (空なら入力をそのまま返す)
             filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数 (既定は64)
             is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
         """
@@ -230,10 +234,9 @@ class Canceller:
 
         input_path = Path(input_path).resolve()
         output_path = Path(output_path).resolve()
-        protected_paths = [input_path, *(reference.path for reference in self._references)]
+        protected_paths = [input_path, *(path for reference in self._references for path in reference.paths)]
         if output_path in protected_paths or (
-            output_path.exists()
-            and any(path is not None and path.exists() and output_path.samefile(path) for path in protected_paths)
+            output_path.exists() and any(path.exists() and output_path.samefile(path) for path in protected_paths)
         ):
             raise ValueError('Output must differ from the input and reference files.')
         if output_path.suffix.lower() != '.wav':
@@ -297,6 +300,11 @@ class Canceller:
         if self._is_closed is True:
             raise ValueError('Canceller is closed.')
         started_at = time.perf_counter()
+        # 複数トラックをまとめた参照は全ファイル名を記録し、単一ファイルの表現は維持する
+        reference_names: list[str | tuple[str, ...]] = [
+            str(reference.paths[0]) if len(reference.paths) == 1 else tuple(str(path) for path in reference.paths)
+            for reference in self._references
+        ]
         if self._index is None and len(self._references) > 0:
             self._index = ReferenceIndex(self._references)
 
@@ -466,13 +474,13 @@ class Canceller:
                         match.stop_sample,
                         'applied',
                         'scene_correspondence',
-                        reference=str(self._references[match.reference_index].path),
+                        reference=reference_names[match.reference_index],
                         reference_start_seconds=match.offset_seconds
                         + match.start_sample / source.sample_rate * match.rate_ratio,
                         rate_ratio=match.rate_ratio,
                         alternatives=tuple(
                             ReferenceMatch(
-                                str(self._references[reference_index].path),
+                                reference_names[reference_index],
                                 offset + match.start_sample / source.sample_rate * ratio,
                                 ratio,
                             )
@@ -510,7 +518,7 @@ class Canceller:
 def cancel(
     audio: Audio,
     sample_rate: int,
-    references: Sequence[str | Path] = (),
+    references: Sequence[str | Path | ReferenceTracks] = (),
     *,
     filter_taps: int = 64,
     is_aggressive: bool = False,
@@ -521,7 +529,7 @@ def cancel(
     Args:
         audio (Audio): float32 の入力波形
         sample_rate (int): 入力のサンプルレート
-        references (Sequence[str | Path]): 参照ファイルの一覧
+        references (Sequence[str | Path | ReferenceTracks]): 参照ファイルの一覧
         filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
         is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
 
@@ -536,7 +544,7 @@ def cancel(
 def cancel_file(
     input_path: str | Path,
     output_path: str | Path,
-    references: Sequence[str | Path] = (),
+    references: Sequence[str | Path | ReferenceTracks] = (),
     *,
     overwrite: bool = False,
     filter_taps: int = 64,
@@ -548,7 +556,7 @@ def cancel_file(
     Args:
         input_path (str | Path): 処理対象の音声
         output_path (str | Path): 出力 WAV の保存先
-        references (Sequence[str | Path]): 参照ファイルの一覧
+        references (Sequence[str | Path | ReferenceTracks]): 参照ファイルの一覧
         overwrite (bool): 既存の出力ファイルを置き換えるか
         filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
         is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか

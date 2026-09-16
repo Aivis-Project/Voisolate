@@ -11,7 +11,7 @@ import soxr
 from scipy import signal
 from typer.testing import CliRunner
 
-from voisolate import Canceller, cancel, cancel_file
+from voisolate import Canceller, ReferenceTracks, cancel, cancel_file
 from voisolate.__main__ import app
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
@@ -78,6 +78,38 @@ def test_file_output_keeps_float_peaks_and_rejects_overwriting_input(tmp_path: P
         cancel_file(input_path, input_alias, overwrite=True)
     assert input_alias.samefile(input_path)
     np.testing.assert_array_equal(sf.read(input_path, dtype='float32')[0], audio)
+
+
+def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:
+    """別ファイルのステレオと6チャンネルを併用し、結合済み参照と同じ減算結果を得る。"""
+
+    generator = np.random.default_rng(371)
+    sample_rate = 8000
+    reference = generator.normal(0, 0.05, (sample_rate * 6, 8)).astype(np.float32)
+    target = np.asarray(reference[:, :2] * np.float32(0.3) + reference[:, 4:6] * np.float32(0.6), dtype=np.float32)
+    target += generator.normal(0, 0.01, target.shape).astype(np.float32)
+    stereo_path, surround_path, combined_path = (
+        tmp_path / name for name in ('stereo.wav', 'surround.wav', 'combined.wav')
+    )
+    input_path = tmp_path / 'input.wav'
+    sf.write(stereo_path, reference[:, :2], sample_rate, subtype='FLOAT')
+    sf.write(surround_path, reference[:, 2:], sample_rate, subtype='FLOAT')
+    sf.write(combined_path, reference, sample_rate, subtype='FLOAT')
+    sf.write(input_path, target, sample_rate, subtype='FLOAT')
+    tracks = ReferenceTracks([stereo_path, surround_path])
+    expected = cancel(target, sample_rate, [combined_path])
+    actual = cancel(target, sample_rate, [tracks])
+    np.testing.assert_array_equal(actual.audio, expected.audio)
+    assert any(region.status == 'applied' for region in actual.regions)
+    assert all(
+        region.reference == (str(stereo_path), str(surround_path))
+        for region in actual.regions
+        if region.status == 'applied'
+    )
+    # 併用した後方のトラックも保存先に使えず、元の参照音声を保つ
+    with pytest.raises(ValueError, match='Output must differ'):
+        cancel_file(input_path, surround_path, [tracks], overwrite=True)
+    np.testing.assert_array_equal(sf.read(surround_path, dtype='float32')[0], reference[:, 2:])
 
 
 def test_cli_report_cannot_replace_audio(tmp_path: Path) -> None:
