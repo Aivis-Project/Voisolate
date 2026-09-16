@@ -1,6 +1,7 @@
 """サンプル配置、ピーク、元ファイルの保護に関する公開 API の回帰試験。"""
 
 import errno
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -154,10 +155,13 @@ def test_cli_reference_folder_matches_explicit_files(tmp_path: Path) -> None:
     nested.mkdir()
     (nested / 'broken.wav').write_bytes(b'not audio')
 
-    expected = CliRunner().invoke(app, [str(input_path), str(expected_path), '-r', str(reference_path)])
-    actual = CliRunner().invoke(
-        app, [str(input_path), str(output_path), '-r', str(reference_path), '-r', str(references), '--overwrite']
-    )
+    # ここでは参照の収集と減算を検証し、後段の分離モデルは入力をそのまま保存する代役にする
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        expected = CliRunner().invoke(app, [str(input_path), str(expected_path), '-r', str(reference_path)])
+        actual = CliRunner().invoke(
+            app, [str(input_path), str(output_path), '-r', str(reference_path), '-r', str(references), '--overwrite']
+        )
     assert expected.exit_code == actual.exit_code == 0, (expected.output, actual.output)
     np.testing.assert_array_equal(sf.read(output_path)[0], sf.read(expected_path)[0])
     np.testing.assert_array_equal(sf.read(input_path, dtype='float32', always_2d=True)[0], target)
@@ -193,7 +197,7 @@ def test_file_output_without_hard_link_support(tmp_path: Path) -> None:
     output_path = tmp_path / 'output.wav'
     audio = np.array([[1.23, -1.5], [0.1, -0.1]], dtype=np.float32)
     sf.write(input_path, audio, 44100, subtype='FLOAT')
-    with patch('voisolate.canceller.os.link', side_effect=OSError(errno.EPERM, 'Links unsupported')):
+    with patch('voisolate.audio.os.link', side_effect=OSError(errno.EPERM, 'Links unsupported')):
         cancel_file(input_path, output_path)
         with pytest.raises(FileExistsError):
             cancel_file(input_path, output_path)

@@ -1,17 +1,27 @@
 [project]
 name = "voisolate"
 version = "0.1.0"
-description = "Reference-guided audio cancellation with native sample rate and channel preservation"
+description = "Voice extraction with optional reference-guided audio cancellation"
 readme = "Readme.md"
 license = "MIT"
 license-files = ["License.txt"]
 requires-python = ">=3.13,<3.15"
 dependencies = [
+    "audio-separator>=0.45.0,<0.48.0",
+    # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれない
+    "audioread>=3.1.0",
+    "huggingface-hub>=0.34.0",
     "numpy>=2.2.0",
     "scipy>=1.15.0",
     "soundfile",
     "soxr>=1.0.0",
+    "torch>=2.12.1,<2.13.0",
     "typer>=0.27.1",
+    # audio-separator の起動時に必要な ONNX Runtime は、OS ごとに1種類だけ導入する
+    "onnxruntime==1.23.2; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "onnxruntime>=1.24.0,<2.0.0; (sys_platform == 'darwin' and platform_machine != 'x86_64') or (sys_platform == 'linux' and platform_machine != 'x86_64')",
+    "onnxruntime-directml>=1.24.0,<2.0.0; sys_platform == 'win32'",
+    "onnxruntime-gpu>=1.27.0,<1.30.0; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 
 [dependency-groups]
@@ -36,6 +46,17 @@ exclude-newer = "1 week"
 [tool.uv.build-backend]
 # ルートにパッケージがあるため module-root を空にする
 module-root = ""
+
+[tool.uv.sources]
+# NVIDIA GPU を使う Windows x64 と Linux x64 では CUDA 13.0 版を選ぶ
+torch = [
+    { index = "pytorch-cu130", marker = "(sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
 
 [tool.taskipy.tasks]
 lint = "ruff check --fix . ; pyright"
@@ -88,6 +109,7 @@ typeCheckingMode = "strict"
 pythonPlatform = "All"
 # インクルードするパッケージパス
 include = [
+    "evaluation/",
     "voisolate/",
     "tests/",
 ]

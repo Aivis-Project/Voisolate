@@ -1,0 +1,459 @@
+"""Mel-Band Roformer による音声分離を、再利用可能なモデルとして提供する。"""
+
+from __future__ import annotations
+
+import gc
+import shutil
+import subprocess
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING, Literal, cast
+
+import numpy as np
+import soundfile as sf
+
+
+if TYPE_CHECKING:
+    from audio_separator.separator import Separator
+    from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
+
+
+type RoformerMode = Literal['separate', 'denoise']
+
+
+MODEL_FILE_DIR = Path.home() / '.cache' / 'audio-separator'
+OUTPUT_SAMPLE_RATE = 44100
+NORMALIZATION_THRESHOLD = 0.9
+AMPLIFICATION_THRESHOLD = 0.0
+
+BIG_BETA7_REPOSITORY = 'pcunwa/Mel-Band-Roformer-big'
+BIG_BETA7_MODEL_FILENAME = 'melband_roformer_big_beta7.ckpt'
+BIG_BETA7_CONFIG_FILENAME = 'config_melbandroformer_big_beta7.yaml'
+
+BLEED_SUPPRESSOR_MODEL_FILENAME = 'mel_band_roformer_bleed_suppressor_v1.ckpt'
+
+
+@dataclass(frozen=True, slots=True)
+class RoformerModeConfig:
+    """モードごとのモデル名と、取り出す音声ステムを保持する。"""
+
+    model_name: str
+    output_stem: str
+    hugging_face_repo_id: str | None = None
+    hugging_face_files: tuple[tuple[str, str], ...] = ()
+
+
+ROFORMER_MODE_CONFIGS: dict[RoformerMode, RoformerModeConfig] = {
+    'separate': RoformerModeConfig(
+        model_name=BIG_BETA7_MODEL_FILENAME,
+        output_stem='Vocals',
+        hugging_face_repo_id=BIG_BETA7_REPOSITORY,
+        hugging_face_files=(
+            ('big_beta7.ckpt', BIG_BETA7_MODEL_FILENAME),
+            ('big_beta7.yaml', BIG_BETA7_CONFIG_FILENAME),
+        ),
+    ),
+    'denoise': RoformerModeConfig(
+        model_name=BLEED_SUPPRESSOR_MODEL_FILENAME,
+        output_stem='Bleed',
+    ),
+}
+
+
+@cache
+def _load_separator_class() -> type[Separator]:
+    """
+    Big Beta 7 を公開モデル一覧へ追加した `Separator` の派生クラスを返す。
+
+    Returns:
+        type[Separator]: Big Beta 7 と標準モデルを扱える `Separator` の派生クラス
+    """
+
+    # audio-separator は torch とモデル関連の依存を読み込むため、ライブラリの import 時には読み込まない
+    from audio_separator.separator import Separator
+
+    class LocalModelSeparator(Separator):
+        """公開一覧に含まれない Big Beta 7 をローカルキャッシュから扱えるようにする。"""
+
+        def list_supported_model_files(self) -> dict[str, dict[str, dict[str, object]]]:
+            """
+            Big Beta 7 を MDXC の対応モデル表へ追加する。
+
+            Returns:
+                dict[str, dict[str, dict[str, object]]]: モデル種別ごとの対応モデル表
+            """
+
+            supported_model_files = cast(
+                dict[str, dict[str, dict[str, object]]],
+                super().list_supported_model_files(),
+            )
+            supported_model_files.setdefault('MDXC', {})[
+                'MDXC Roformer Model: MelBand Roformer | Big Beta 7 by unwa'
+            ] = {
+                'filename': BIG_BETA7_MODEL_FILENAME,
+                'scores': {},
+                'stems': ['vocals', 'other'],
+                'target_stem': 'vocals',
+                'download_files': [BIG_BETA7_MODEL_FILENAME, BIG_BETA7_CONFIG_FILENAME],
+            }
+            return supported_model_files
+
+    return LocalModelSeparator
+
+
+def _require_mdxc_model(separator: Separator) -> MDXCSeparator:
+    """
+    読み込み済みの分離器が MDXC モデルを保持していることを確認する。
+
+    Args:
+        separator (Separator): モデルをロードした `Separator`
+
+    Returns:
+        MDXCSeparator: 実際にロードされている MDXC モデル
+
+    Raises:
+        RuntimeError: MDXC モデルがロードされていない場合
+    """
+
+    # MDXCSeparator の import は torch を読み込むため、モデルを使う段階まで遅らせる
+    from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
+
+    model_instance = separator.model_instance
+    if model_instance is None or not isinstance(model_instance, MDXCSeparator):
+        raise RuntimeError('A Mel-Band Roformer model is required.')
+    return model_instance
+
+
+class RoformerSeparator:
+    """
+    Big Beta 7 または Bleed Suppressor をロードし、複数の音声ファイルへ再利用する。
+
+    出力は `audio-separator` の既存の正規化設定を使った 44.1kHz・ステレオの float32 WAV とし、
+    分離モデルが作るステムのうち、モードに対応する1つだけを保存する。
+    """
+
+    def __init__(self, mode: Literal['separate', 'denoise'], output_dir: Path) -> None:
+        """
+        指定されたモードのモデルをロードする。
+
+        Args:
+            mode (Literal['separate', 'denoise']): Big Beta 7 または Bleed Suppressor の選択
+            output_dir (Path): モデルが作る一時音声の保存先
+
+        Raises:
+            RuntimeError: 指定したモデルを MDXC モデルとして確認できない場合
+        """
+
+        # 次の入力でも同じモデルを使うか、上位の分離処理が判断するための方式
+        self.mode = mode
+        # モデルの取得元と出力ステムを、初期化と separate_file() で共有する
+        self._config = ROFORMER_MODE_CONFIGS[mode]
+        # 推論中の入力変換と生成音声を置き、separate_file() の終了時に回収する
+        self.output_dir = output_dir
+        # 入力ごとの separate_file() で使い、release() で参照を外す分離器
+        self.separator: Separator | None = None
+        # モデル固有の設定へアクセスする処理は、ロード済み型を確認した後のメソッドだけで使う
+        self._model: MDXCSeparator | None = None
+        # 1回の分離で作る入力変換用一時ディレクトリを保持し、短尺パディングの保存先にも使う
+        self._temporary_input_dir: Path | None = None
+
+        self._prepare_local_model_files()
+        separator_class = _load_separator_class()
+        # モデルのサンプルレートと音量補正をそろえ、後段では同じ振幅のまま保存する
+        separator = separator_class(
+            model_file_dir=str(MODEL_FILE_DIR),
+            output_dir=str(output_dir),
+            output_format='WAV',
+            normalization_threshold=NORMALIZATION_THRESHOLD,
+            amplification_threshold=AMPLIFICATION_THRESHOLD,
+            output_single_stem=self._config.output_stem,
+            sample_rate=OUTPUT_SAMPLE_RATE,
+            use_soundfile=True,
+        )
+        separator.load_model(model_filename=self._config.model_name)
+        self.separator = separator
+        self._model = _require_mdxc_model(separator)
+        self._reduce_target_roformer_memory()
+
+    @property
+    def model_name(self) -> str:
+        """
+        現在のモードで使うモデルファイル名を返す。
+
+        Returns:
+            str: モデルファイル名
+        """
+
+        return self._config.model_name
+
+    def separate_file(self, source_path: Path, target_path: Path) -> None:
+        """
+        1つの音声からモードに対応するステムを取り出し、指定先へ保存する。
+
+        Args:
+            source_path (Path): 分離対象の音声ファイル
+            target_path (Path): 44.1kHz・ステレオの float32 WAV を保存する先
+
+        Raises:
+            RuntimeError: モデルが解放済み、出力が生成されない、または出力形式が不正な場合
+            ValueError: 入力と出力が同じファイルの場合
+        """
+
+        separator = self.separator
+        if separator is None:
+            raise RuntimeError('The Roformer separator has been released.')
+        if source_path.resolve() == target_path.resolve():
+            raise ValueError('The output path must differ from the input path.')
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        generated_path: Path | None = None
+        with TemporaryDirectory(prefix='.roformer-input-', dir=self.output_dir) as temporary_dir:
+            self._temporary_input_dir = Path(temporary_dir)
+            try:
+                model_input_path = self._prepare_model_input(source_path)
+                prepared_path = self._prepare_short_input(model_input_path)
+                output_name = f'{target_path.stem}-{self.mode}'
+                output_files = separator.separate(
+                    str(prepared_path),
+                    custom_output_names={self._config.output_stem: output_name},
+                )
+                if len(output_files) == 0:
+                    raise RuntimeError(f'Roformer produced no output. source: {source_path}')
+                generated_path = Path(output_files[0])
+                if generated_path.is_file() is False:
+                    generated_path = self.output_dir / generated_path
+                if generated_path.is_file() is False:
+                    generated_path = self.output_dir / f'{output_name}.wav'
+                if generated_path.is_file() is False:
+                    raise RuntimeError(f'Roformer output was not found. source: {source_path}')
+                self._publish_output(generated_path, model_input_path, target_path)
+            finally:
+                self._temporary_input_dir = None
+                # 分離器の一時出力だけを回収し、完成した音声は指定の保存先に残す
+                if (
+                    generated_path is not None
+                    and generated_path.resolve() != target_path.resolve()
+                    and generated_path.is_file() is True
+                ):
+                    generated_path.unlink()
+
+    def release(self) -> None:
+        """
+        モデル参照を外し、呼び出し側が推論用メモリを解放できる状態にする。
+        """
+
+        # torch を使うモデルの解放時だけ読み込み、ライブラリの import は軽量に保つ
+        import torch
+
+        self._model = None
+        self.separator = None
+        gc.collect()
+        if torch.cuda.is_available() is True:
+            torch.cuda.empty_cache()
+
+    def _prepare_local_model_files(self) -> None:
+        """Big Beta 7 の本体と設定を共有キャッシュへ配置する。"""
+
+        if len(self._config.hugging_face_files) == 0:
+            return
+        repository = self._config.hugging_face_repo_id
+        if repository is None:
+            raise RuntimeError('A Hugging Face repository is required for this model.')
+
+        # Hugging Face のクライアントはモデルを実際に使うときだけ必要なので、ライブラリの import 時には読み込まない
+        from huggingface_hub import hf_hub_download
+
+        MODEL_FILE_DIR.mkdir(parents=True, exist_ok=True)
+        for source_filename, local_filename in self._config.hugging_face_files:
+            target_path = MODEL_FILE_DIR / local_filename
+            if target_path.is_file() is True:
+                continue
+            downloaded_path = Path(hf_hub_download(repo_id=repository, filename=source_filename))
+            temporary_path = target_path.with_suffix(f'{target_path.suffix}.part')
+            shutil.copyfile(downloaded_path, temporary_path)
+            temporary_path.replace(target_path)
+
+    def _prepare_model_input(self, source_path: Path) -> Path:
+        """
+        `audio-separator` へ渡す入力を float32 WAV と2チャンネル以下へそろえる。
+
+        Args:
+            source_path (Path): 分離対象の音声ファイル
+
+        Returns:
+            Path: 元ファイル、または変換した一時 WAV
+
+        Raises:
+            RuntimeError: 入力を FFmpeg でデコードできない場合
+        """
+
+        try:
+            source_info = sf.info(source_path)
+        except (OSError, RuntimeError, sf.LibsndfileError):
+            source_info = None
+        if source_info is not None and source_info.subtype == 'FLOAT' and source_info.channels <= 2:
+            return source_path
+
+        temporary_input_dir = self._temporary_input_dir or self.output_dir
+        temporary_input_dir.mkdir(parents=True, exist_ok=True)
+        converted_path = temporary_input_dir / 'input.wav'
+        command = [
+            'ffmpeg',
+            '-v',
+            'error',
+            '-nostdin',
+            '-y',
+            '-i',
+            str(source_path),
+            '-map',
+            '0:a:0',
+            '-vn',
+        ]
+        if source_info is None or source_info.channels > 2:
+            # FFmpeg の標準ダウンミックスで、多チャンネル入力をモデルが扱うステレオへそろえる
+            command.extend(['-ac', '2'])
+        command.extend(['-c:a', 'pcm_f32le', str(converted_path)])
+        try:
+            subprocess.run(command, capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError) as exception:
+            raise RuntimeError(f'Failed to prepare audio input: {source_path}') from exception
+        return converted_path
+
+    def _reduce_target_roformer_memory(self) -> None:
+        """単一ステムの長尺推論で、保存するステムだけに全長バッファを割り当てる。"""
+
+        model = self._active_model()
+        model_data = model.model_data
+        if not isinstance(model_data, dict):
+            raise RuntimeError('The Roformer model configuration is unavailable.')
+        training_config = model_data.get('training')
+        if not isinstance(training_config, dict):
+            raise RuntimeError('The Roformer training configuration is unavailable.')
+        target_instrument = training_config.get('target_instrument')
+        instruments = training_config.get('instruments')
+        if target_instrument is not None and isinstance(instruments, list) and instruments != [target_instrument]:
+            # MDXCSeparator は設定を ml_collections.ConfigDict へ変換して保持するため、実際の型を確認してから書き換える
+            from ml_collections import ConfigDict
+
+            runtime_training_config = model.model_data_cfgdict.get('training')
+            if not isinstance(runtime_training_config, ConfigDict):
+                raise RuntimeError('The Roformer runtime training configuration is unavailable.')
+            runtime_training_config['instruments'] = [target_instrument]
+        if (
+            isinstance(model.primary_stem_name, str)
+            and self._config.output_stem.casefold() == model.primary_stem_name.casefold()
+        ):
+            model.is_primary_stem_main_target = False
+
+    def _active_model(self) -> MDXCSeparator:
+        """
+        解放されていない MDXC モデルを返す。
+
+        Returns:
+            MDXCSeparator: 現在ロードされている MDXC モデル
+
+        Raises:
+            RuntimeError: モデルが解放済みの場合
+        """
+
+        model = self._model
+        if model is None:
+            raise RuntimeError('The Roformer separator has been released.')
+        return model
+
+    def _prepare_short_input(self, source_path: Path) -> Path:
+        """
+        モデルの1チャンクより短い入力だけ、float32 の無音を足した WAV へ変換する。
+
+        Args:
+            source_path (Path): 分離対象の音声ファイル
+
+        Returns:
+            Path: モデルへ渡す元音声、または無音を追加した一時 WAV
+        """
+
+        model = self._active_model()
+        model_data = model.model_data
+        if not isinstance(model_data, dict):
+            raise RuntimeError('The Roformer model configuration is unavailable.')
+        model_config = model_data.get('model')
+        audio_config = model_data.get('audio')
+        inference_config = model_data.get('inference')
+        if (
+            not isinstance(model_config, dict)
+            or not isinstance(audio_config, dict)
+            or not isinstance(inference_config, dict)
+        ):
+            raise RuntimeError('The Roformer timing configuration is unavailable.')
+        hop_length = model_config.get('stft_hop_length') or audio_config.get('hop_length')
+        dimension = inference_config.get('dim_t')
+        if not isinstance(hop_length, int) or not isinstance(dimension, int):
+            raise RuntimeError('The Roformer timing configuration is invalid.')
+        minimum_samples = hop_length * (dimension - 1)
+
+        # ヘッダだけを先に読み、必要な入力だけを float32 で読み込む
+        source_info = sf.info(source_path)
+        estimated_samples = round(source_info.frames * OUTPUT_SAMPLE_RATE / source_info.samplerate)
+        if estimated_samples >= minimum_samples:
+            return source_path
+
+        required_source_samples = int(np.ceil(minimum_samples * source_info.samplerate / OUTPUT_SAMPLE_RATE))
+        audio, source_sample_rate = sf.read(source_path, dtype='float32', always_2d=True)
+        padded_audio = np.pad(audio, ((0, max(0, required_source_samples - len(audio))), (0, 0)))
+        padding_directory = self._temporary_input_dir or self.output_dir
+        padding_directory.mkdir(parents=True, exist_ok=True)
+        padded_path = padding_directory / f'{source_path.stem}-padded.wav'
+        sf.write(padded_path, padded_audio, source_sample_rate, format='WAV', subtype='FLOAT')
+        return padded_path
+
+    def _publish_output(self, generated_path: Path, source_path: Path, target_path: Path) -> None:
+        """
+        分離結果をステレオ・44.1kHz・float32 へそろえ、元の再生時間へ切り詰めて保存する。
+
+        Args:
+            generated_path (Path): `audio-separator` が生成したステム
+            source_path (Path): 元音声の長さを確認する入力
+            target_path (Path): 完成した WAV の保存先
+
+        Raises:
+            RuntimeError: 生成結果のレートまたはチャンネル数が対応範囲外の場合
+        """
+
+        source_info = sf.info(source_path)
+        generated_info = sf.info(generated_path)
+        if generated_info.samplerate != OUTPUT_SAMPLE_RATE:
+            raise RuntimeError(f'Roformer output has an unexpected sample rate: {generated_info.samplerate}')
+        if generated_info.frames == 0:
+            raise RuntimeError(f'Roformer output is empty. source: {source_path}')
+        if generated_info.channels not in (1, 2):
+            raise RuntimeError(f'Roformer output has an unsupported channel count: {generated_info.channels}')
+
+        expected_frames = round(source_info.frames * OUTPUT_SAMPLE_RATE / source_info.samplerate)
+        if generated_info.frames < expected_frames:
+            raise RuntimeError(f'Roformer output is shorter than the input. source: {source_path}')
+
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.roformer-output-', dir=target_path.parent) as temporary_dir:
+            temporary_path = Path(temporary_dir) / target_path.name
+            # 分割して読み書きし、長尺の出力をもう一度全長の配列へ読み込むメモリを省く
+            with (
+                sf.SoundFile(generated_path) as source,
+                sf.SoundFile(
+                    temporary_path,
+                    mode='w',
+                    samplerate=OUTPUT_SAMPLE_RATE,
+                    channels=2,
+                    format='WAV',
+                    subtype='FLOAT',
+                ) as output,
+            ):
+                remaining = expected_frames
+                while remaining > 0:
+                    audio = source.read(min(remaining, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True)
+                    if generated_info.channels == 1:
+                        audio = np.repeat(audio, 2, axis=1)
+                    output.write(audio)
+                    remaining -= len(audio)
+            temporary_path.replace(target_path)

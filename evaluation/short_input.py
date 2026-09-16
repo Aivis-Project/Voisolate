@@ -2,16 +2,17 @@
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
 import soundfile as sf
-from audio_separator.separator import Separator as DatasetAudioSeparator
 
 from evaluation.separator import SeparationEvaluation
 from voisolate import cancel_file
+from voisolate.roformer import RoformerSeparator
 
 
 class ShortInputEvaluation:
@@ -31,8 +32,11 @@ class ShortInputEvaluation:
         output_root.mkdir(parents=True, exist_ok=True)
         requests: list[dict[str, str]] = []
         observations: list[dict[str, Any]] = []
-        # 短尺パディングは公開 API にないため、実処理を差し替えて保存形式の変化だけを記録する
-        original_prepare = getattr(DatasetAudioSeparator, '_prepare_short_input')
+        # 非公開メソッドを観測する評価なので、既知の _prepare_short_input を名前で取得して差し替える
+        ## RoformerSeparator が定義する Path 入出力のメソッドを使い、パディング前後の保存形式を記録する
+        original_prepare = cast(
+            Callable[[RoformerSeparator, Path], Path], getattr(RoformerSeparator, '_prepare_short_input')
+        )
         for sample_rate in (44100, 48000):
             time_axis = np.arange(sample_rate + 1) / sample_rate
             audio = np.stack(
@@ -56,12 +60,12 @@ class ShortInputEvaluation:
             output_path.with_suffix('.json').write_text(json.dumps(result.metadata(), indent=2) + '\n')
             requests.append({'input': str(output_path), 'output': str(output_root / f'bb7-{sample_rate}.wav')})
 
-        def observe_prepare(separator: DatasetAudioSeparator, source_path: Path) -> Path:
+        def observe_prepare(separator: RoformerSeparator, source_path: Path) -> Path:
             """
             実際のパディングを実行し、保存形式と先頭区間の変化を記録する。
 
             Args:
-                separator (DatasetAudioSeparator): 現在使っている音声分離器
+                separator (RoformerSeparator): 現在使っている音声分離器
                 source_path (Path): 分離器へ渡す短尺 WAV
 
             Returns:
@@ -90,7 +94,7 @@ class ShortInputEvaluation:
 
         request_path = output_root / 'separation-requests.json'
         request_path.write_text(json.dumps(requests, indent=2) + '\n')
-        with patch.object(DatasetAudioSeparator, '_prepare_short_input', observe_prepare):
+        with patch.object(RoformerSeparator, '_prepare_short_input', observe_prepare):
             SeparationEvaluation.run(request_path)
         (output_root / 'report.json').write_text(json.dumps(observations, indent=2) + '\n')
         print(json.dumps(observations, indent=2))

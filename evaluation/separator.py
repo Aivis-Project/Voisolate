@@ -1,4 +1,4 @@
-"""基準となる音声分離器をその環境で実行し、一様なゲインを記録する。"""
+"""Voisolate の音声分離を実行し、一様なゲインを記録する。"""
 
 import argparse
 import importlib.metadata
@@ -6,23 +6,19 @@ import inspect
 import json
 import subprocess
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
-import audio_separator.separator as separation_module
 import numpy as np
 import soundfile as sf
-from enum import StrEnum
-
-
-class SourceAudioProcessing(StrEnum):
-    General = 'general'
-    Denoise = 'denoise'
 from audio_separator.separator.uvr_lib_v5 import spec_utils
 
+import voisolate.roformer as separation_module
 from voisolate.audio import AudioSource
+from voisolate.roformer import RoformerSeparator
 
 
 class SeparationEvaluation:
@@ -31,13 +27,13 @@ class SeparationEvaluation:
     """
 
     @staticmethod
-    def run(request_path: Path, mode: SourceAudioProcessing = SourceAudioProcessing.General) -> None:
+    def run(request_path: Path, mode: Literal['separate', 'denoise'] = 'separate') -> None:
         """
         入力と出力の組をまとめて処理し、モデルを実行中に共有する。
 
         Args:
             request_path (Path): input と output を持つ項目の配列を保存した JSON
-            mode (SourceAudioProcessing): Big Beta 7 による音源分離か Bleed Suppressor によるノイズ除去
+            mode (Literal['separate', 'denoise']): Big Beta 7 による音源分離か Bleed Suppressor によるノイズ除去
         """
 
         requests: list[dict[str, str]] = json.loads(request_path.read_text())
@@ -82,7 +78,7 @@ class SeparationEvaluation:
 
         # 評価中に使った依存と実装の所在を記録し、異なる環境の出力を識別する
         module_path = Path(separation_module.__file__).resolve()
-        repository = module_path.parents[2]
+        repository = module_path.parents[1]
         revision = subprocess.run(
             ['git', '-C', str(repository), 'rev-parse', 'HEAD'],
             capture_output=True,
@@ -92,7 +88,10 @@ class SeparationEvaluation:
         versions = {
             name: importlib.metadata.version(name) for name in ('audio-separator', 'torch', 'numpy', 'soundfile')
         }
-        with separation_module.Separator(output_dir=str(output_directory)) as separator:
+        output_directory.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix='.separating-', dir=output_directory) as temporary, ExitStack() as stack:
+            separator = RoformerSeparator(mode, Path(temporary))
+            stack.callback(separator.release)
             for request in requests:
                 source_path = Path(request['input'])
                 output_path = Path(request['output'])
@@ -100,7 +99,7 @@ class SeparationEvaluation:
                 if output_path.exists() and metadata_path.exists():
                     # モデルごとの比較結果を区別するため、既存出力は処理記録のモデル名も照合する
                     previous = json.loads(metadata_path.read_text())
-                    if previous.get('model') != separator.config.model_name:
+                    if previous.get('model') != separator.model_name:
                         raise ValueError(
                             f'Existing output uses a different model; select a new output path: {output_path}'
                         )
@@ -129,12 +128,12 @@ class SeparationEvaluation:
                             for start in range(0, source.frames, source.sample_rate * 30):
                                 decoded.write(source.read(start, min(source.frames, start + source.sample_rate * 30)))
                     with patch.object(spec_utils, 'normalize', record_normalize):
-                        separator.separate(separation_input, output_path)
+                        separator.separate_file(separation_input, output_path)
                 elapsed = time.perf_counter() - started_at
                 # 元の音量へ戻すために必要な、出力までの一様な音量補正を集計する
                 ## Bleed Suppressor は Instrumental と Bleed を個別に正規化するため、出力する Bleed 側の補正を使う
                 callers = [item['caller'] for item in normalizations]
-                if mode == SourceAudioProcessing.Denoise:
+                if mode == 'denoise':
                     expected_callers = ['separate', 'separate', 'separate', 'write_audio_soundfile']
                     output_normalization_indices = [0, 2, 3]
                 else:
@@ -147,10 +146,10 @@ class SeparationEvaluation:
                 report = {
                     'input': str(source_path),
                     'output': str(output_path),
-                    'builder_revision': revision,
+                    'voisolate_revision': revision,
                     'separator_module': str(module_path),
                     'versions': versions,
-                    'model': separator.config.model_name,
+                    'model': separator.model_name,
                     'normalizations': normalizations,
                     'output_normalization_indices': output_normalization_indices,
                     'total_gain': total_gain,
@@ -172,9 +171,9 @@ if __name__ == '__main__':
     parser.add_argument('requests', type=Path)
     parser.add_argument(
         '--mode',
-        choices=['general', 'denoise'],
-        default='general',
-        help='general: Big Beta 7, denoise: Bleed Suppressor',
+        choices=['separate', 'denoise'],
+        default='separate',
+        help='separate: Big Beta 7, denoise: Bleed Suppressor',
     )
     arguments = parser.parse_args()
-    SeparationEvaluation.run(arguments.requests, SourceAudioProcessing(arguments.mode))
+    SeparationEvaluation.run(arguments.requests, arguments.mode)

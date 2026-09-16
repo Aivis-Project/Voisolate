@@ -6,13 +6,17 @@ from typing import Annotated
 import soundfile as sf
 import typer
 
-from voisolate import Canceller
+from voisolate import ReferenceTracks, SeparationMode, Separator
 
 
-app = typer.Typer(help='参照音源に対応する成分を減算し、元のレートと長さの float32 WAV を保存します。')
+app = typer.Typer(
+    help='音声からボーカル・声を抽出します。混ざっている曲や BGM の元音源を指定すると、参照による除去も行います。'
+)
 
 
-@app.command()
+@app.command(
+    help='音声からボーカル・声を抽出し、float32 WAV に保存します。参照音源を指定すると、モデルで分離する前に参照成分も除去します。'
+)
 def main(
     input_path: Annotated[Path, typer.Argument(help='処理対象の音声ファイル')],
     output_path: Annotated[Path, typer.Argument(help='出力 WAV の保存先')],
@@ -20,23 +24,43 @@ def main(
         list[Path] | None,
         typer.Option('--reference', '-r', help='参照音源のファイルまたはフォルダ。複数回指定できます'),
     ] = None,
+    reference_track: Annotated[
+        list[Path] | None,
+        typer.Option(
+            '--reference-track',
+            help='同じ時刻から始まる音声を1つの参照として併用。ステレオ版・5.1ch 版などを繰り返し指定',
+        ),
+    ] = None,
+    mode: Annotated[
+        SeparationMode,
+        typer.Option(help='separate: 音源分離、separate-and-denoise: 音源分離＋ノイズ除去、denoise: ノイズ除去'),
+    ] = SeparationMode.SeparateAndDenoise,
     report: Annotated[Path | None, typer.Option(help='対応区間と処理結果を保存する JSON')] = None,
+    intermediate_dir: Annotated[Path | None, typer.Option(help='指定したときだけ中間音声も保存するフォルダ')] = None,
     overwrite: Annotated[bool, typer.Option(help='既存の出力ファイルを置き換える')] = False,
-    filter_taps: Annotated[int, typer.Option(help='参照位置の配合を推定する区間長の基準サンプル数 (通常は64)')] = 64,
+    should_match_input_format: Annotated[
+        bool,
+        typer.Option(
+            '--match-input-format', help='入力と同じレート・チャンネル数へ変換 (失われた音声情報は復元されません)'
+        ),
+    ] = False,
     is_aggressive: Annotated[
         bool, typer.Option('--aggressive', help='残す声への影響を許容し、参照音の除去を優先する')
     ] = False,
 ) -> None:
     """
-    音声を減算処理し、保存先と適用件数を表示する。
+    音声から声を抽出し、保存先と処理方式を表示する。
 
     Args:
         input_path (Path): 処理対象の音声
         output_path (Path): WAV の保存先
         reference (list[Path] | None): 参照ファイルまたは参照フォルダの一覧
+        reference_track (list[Path] | None): 時刻がそろった、1つの参照として併用する音声ファイル
+        mode (SeparationMode): 声の抽出方式
         report (Path | None): 任意の処理情報の保存先
+        intermediate_dir (Path | None): 指定したときだけ中間音声も保存するフォルダ
         overwrite (bool): 既存出力を置き換えるか
-        filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数
+        should_match_input_format (bool): 入力と同じレートとチャンネル数へ変換するか
         is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
     """
 
@@ -108,25 +132,44 @@ def main(
                 input_path.resolve(),
                 output_path.resolve(),
                 *(path.resolve() for path in reference_paths),
+                *(path.resolve() for path in reference_track or ()),
             ]
+            if intermediate_dir is not None:
+                protected_paths.extend(
+                    (intermediate_dir / filename).resolve() for filename in ('reference-cancelled.wav', 'separated.wav')
+                )
             if report.resolve() in protected_paths or (
                 report.exists() and any(path.exists() and report.samefile(path) for path in protected_paths)
             ):
                 raise ValueError('処理情報の保存先には、入力・出力・参照音声とは別のパスを指定してください。')
             if report.exists() and overwrite is False:
                 raise FileExistsError(report)
-        with Canceller(reference_paths, filter_taps=filter_taps, is_aggressive=is_aggressive) as canceller:
-            result = canceller.cancel_file(input_path, output_path, overwrite=overwrite)
+        # 併用するトラックは、候補として並べる別の曲や音声ファイルと区別して渡す
+        references: list[str | Path | ReferenceTracks] = list(reference_paths)
+        if reference_track is not None:
+            references.append(ReferenceTracks(reference_track))
+        with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
+            result = separator.separate_file(
+                input_path,
+                output_path,
+                overwrite=overwrite,
+                should_match_input_format=should_match_input_format,
+                intermediate_dir=intermediate_dir,
+            )
         if report is not None:
             report.parent.mkdir(parents=True, exist_ok=True)
             with report.open('w' if overwrite else 'x', encoding='utf-8') as file:
                 file.write(json.dumps(result.metadata(), ensure_ascii=False, indent=2) + '\n')
-    except (OSError, ValueError, sf.SoundFileError, subprocess.CalledProcessError) as exception:
+    except (OSError, ValueError, RuntimeError, sf.SoundFileError, subprocess.CalledProcessError) as exception:
         typer.echo(f'処理に失敗しました: {exception}', err=True)
         raise typer.Exit(1) from exception
-    applied = sum(region.status == 'applied' for region in result.regions)
+    mode_labels = {
+        SeparationMode.Separate: '音源分離',
+        SeparationMode.SeparateAndDenoise: '音源分離＋ノイズ除去',
+        SeparationMode.Denoise: 'ノイズ除去',
+    }
     typer.echo(
-        f'{output_path} に保存しました。参照を減算した区間: {applied}/{len(result.regions)}、出力ピーク: {result.output_peak:.6f}'
+        f'{output_path} に保存しました。方式: {mode_labels[result.mode]}、長さ: {result.frames / result.sample_rate:.2f}秒'
     )
 
 

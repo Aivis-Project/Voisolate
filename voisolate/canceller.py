@@ -1,8 +1,5 @@
 """参照検索から減算までをまとめ、波形と処理区間を返す公開 API。"""
 
-import errno
-import os
-import shutil
 import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
@@ -15,7 +12,7 @@ from typing import Any, Literal, Self
 import numpy as np
 import soundfile as sf
 
-from voisolate.audio import Audio, AudioSource, ReferenceTracks
+from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.filtering import ReferenceFilter
 from voisolate.matching import ReferenceIndex
 from voisolate.mixing import ReferenceMixing
@@ -259,26 +256,7 @@ class Canceller:
                 subtype='FLOAT',
             ) as output:
                 result = self._process(source, output.write, progress)
-            if overwrite:
-                os.replace(temporary_path, output_path)
-            else:
-                # 同じ保存先が処理中に作られた場合も、既存ファイルを保持して失敗を返す
-                try:
-                    os.link(temporary_path, output_path)
-                except OSError as exception:
-                    if exception.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
-                        raise
-                    # exFAT などハードリンクを使えない保存先では、排他作成したファイルへコピーする
-                    with output_path.open('xb') as destination, temporary_path.open('rb') as completed:
-                        try:
-                            shutil.copyfileobj(completed, destination)
-                        except BaseException:
-                            # コピー中に失敗した場合は、自分が作成した不完全な出力だけを回収する
-                            created_file = os.fstat(destination.fileno())
-                            destination.close()
-                            if output_path.exists() and os.path.samestat(created_file, output_path.stat()):
-                                output_path.unlink()
-                            raise
+            AudioOutput.publish(temporary_path, output_path, overwrite=overwrite)
         result.output_path = output_path
         return result
 

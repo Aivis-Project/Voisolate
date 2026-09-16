@@ -1,5 +1,8 @@
 """元のサンプル配置を保ちながら、音声を必要な区間だけ読み出す。"""
 
+import errno
+import os
+import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -27,6 +30,42 @@ class ReferenceTracks:
     """
 
     paths: Sequence[str | Path]
+
+
+class AudioOutput:
+    """完成した音声ファイルを保存先へ反映する。"""
+
+    @staticmethod
+    def publish(completed_path: Path, output_path: Path, *, overwrite: bool) -> None:
+        """
+        処理中に作られた既存ファイルも保護し、完成したファイルだけを反映する。
+
+        Args:
+            completed_path (Path): 保存先と同じファイルシステムにある完成済み音声
+            output_path (Path): 利用者が指定した保存先
+            overwrite (bool): 既存の保存先を置き換えるか
+        """
+
+        if overwrite is True:
+            os.replace(completed_path, output_path)
+            return
+        # ハードリンクの作成は排他的なので、処理中に作られた同名ファイルも保持できる
+        try:
+            os.link(completed_path, output_path)
+        except OSError as exception:
+            if exception.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
+                raise
+            # exFAT などハードリンク非対応の保存先では、排他作成したファイルへコピーする
+            with output_path.open('xb') as destination, completed_path.open('rb') as completed:
+                try:
+                    shutil.copyfileobj(completed, destination)
+                except BaseException:
+                    # コピー中に失敗した場合は、自分が作成した不完全な出力だけを回収する
+                    created_file = os.fstat(destination.fileno())
+                    destination.close()
+                    if output_path.exists() and os.path.samestat(created_file, output_path.stat()):
+                        output_path.unlink()
+                    raise
 
 
 class AudioSource:
