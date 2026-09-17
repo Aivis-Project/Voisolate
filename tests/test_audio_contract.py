@@ -2,6 +2,7 @@
 
 import errno
 import shutil
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,7 +14,7 @@ import soxr
 from scipy import signal
 from typer.testing import CliRunner
 
-from voisolate import Canceller, ReferenceTracks, cancel, cancel_file, read_voisolate_tags
+from voisolate import Canceller, ProgressUpdate, ReferenceTracks, cancel, cancel_file, read_voisolate_tags
 from voisolate.__main__ import app
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
@@ -80,6 +81,46 @@ def test_file_output_keeps_float_peaks_and_rejects_overwriting_input(tmp_path: P
         cancel_file(input_path, input_alias, overwrite=True)
     assert input_alias.samefile(input_path)
     np.testing.assert_array_equal(sf.read(input_path, dtype='float32')[0], audio)
+
+
+@pytest.mark.parametrize('channels,is_aggressive', [(2, False), (8, False), (8, True)])
+def test_parallel_cancellation_keeps_audio_and_reports_real_counts(
+    tmp_path: Path, channels: int, is_aggressive: bool
+) -> None:
+    """並列化しても波形と適用区間が一致し、呼び出し元へ検索中の実処理数が届く。"""
+
+    rate = 8000
+    generator = np.random.default_rng(631)
+    reference = generator.normal(0, 0.1, (rate * 9, channels)).astype(np.float32)
+    path = tmp_path / 'reference.wav'
+    sf.write(path, reference, rate, subtype='FLOAT')
+    target = reference[rate : rate * 8, :2] * np.float32(0.4)
+    target += generator.normal(0, 0.01, target.shape).astype(np.float32)
+    with patch('os.process_cpu_count', return_value=1), Canceller([path], is_aggressive=is_aggressive) as canceller:
+        expected = canceller.cancel(target, rate)
+    updates: list[ProgressUpdate] = []
+    thread_ids: set[int] = set()
+
+    def report(update: ProgressUpdate) -> None:
+        updates.append(update)
+        thread_ids.add(threading.get_ident())
+
+    with (
+        patch('os.process_cpu_count', return_value=8),
+        Canceller([path], is_aggressive=is_aggressive, on_progress_detail=report) as canceller,
+    ):
+        actual = canceller.cancel(target, rate)
+    np.testing.assert_array_equal(actual.audio, expected.audio)
+    assert actual.regions == expected.regions
+    assert thread_ids == {threading.get_ident()}
+    assert any(
+        update.stage == 'search' and update.step == 'Verify candidates' and update.completed > 0 for update in updates
+    )
+    for stage in ('references', 'search', 'subtract'):
+        counts = [update for update in updates if update.stage == stage and not update.step]
+        assert counts[-1].status == 'completed'
+        assert counts[-1].completed == counts[-1].total
+        assert [update.completed for update in counts] == sorted(update.completed for update in counts)
 
 
 def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:

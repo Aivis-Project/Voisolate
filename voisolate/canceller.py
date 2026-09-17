@@ -3,7 +3,8 @@
 import os
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -19,6 +20,7 @@ from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.filtering import ReferenceFilter
 from voisolate.matching import ReferenceIndex
 from voisolate.mixing import ReferenceMixing
+from voisolate.progress import DetailedProgressCallback, ProgressUpdate, report_progress
 from voisolate.timeline import MatchedScene, TimelineAlignment
 
 
@@ -159,6 +161,7 @@ class Canceller:
         *,
         filter_taps: int = 64,
         is_aggressive: bool = False,
+        on_progress_detail: DetailedProgressCallback | None = None,
     ) -> None:
         """
         参照音声を開き、参照位置の配合を推定する区間長の基準を設定する。
@@ -170,17 +173,50 @@ class Canceller:
             references (Sequence[str | Path | ReferenceTracks]): 検索対象の参照ファイル (空なら入力をそのまま返す)
             filter_taps (int): 参照位置の配合を推定する区間長の基準サンプル数 (既定は64)
             is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
+            on_progress_detail (DetailedProgressCallback | None): 参照準備から減算までの実処理数を受け取る通知先
         """
 
         if filter_taps < 1 or filter_taps > 4096:
             raise ValueError('filter_taps must be between 1 and 4096.')
         # 参照ファイルと一時デコードをまとめて閉じ、開きかけの失敗でも回収する
         self._stack = ExitStack()
+        self._on_progress_detail = on_progress_detail
         try:
-            self._references = [self._stack.enter_context(AudioSource(path)) for path in references]
+            self._references: list[AudioSource] = []
+            for index, path in enumerate(references):
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate('references', index, len(references), 'references', 'Open references'),
+                )
+                self._references.append(
+                    self._stack.enter_context(
+                        AudioSource(
+                            path,
+                            on_decode=lambda completed: report_progress(
+                                on_progress_detail,
+                                ProgressUpdate(
+                                    'references',
+                                    completed,
+                                    unit='microseconds',
+                                    step='Decode reference',
+                                ),
+                            ),
+                        )
+                    )
+                )
+            report_progress(
+                on_progress_detail,
+                ProgressUpdate(
+                    'references', len(references), len(references), 'references', 'Open references', status='completed'
+                ),
+            )
         except BaseException:
             self._stack.close()
             raise
+        # 他の操作へ1コア分を残し、Python の処理が多い候補検証は少数のスレッドで進める
+        ## 候補検証は多並列で待ち合わせが増えやすいため、4並列を上限とする
+        self._cpu_workers = max(1, (os.process_cpu_count() or 1) - 1)
+        self._search_executor = ThreadPoolExecutor(max_workers=min(4, self._cpu_workers))
         # 検索用特徴は初回の処理で作り、同じインスタンスからの次の入力へ再利用する
         self._index: ReferenceIndex | None = None
         # 参照の前後余白と、複数位置の配合を推定する最小区間の基準を保持する
@@ -222,6 +258,8 @@ class Canceller:
         参照音声と検索用特徴を解放する。
         """
 
+        # 読み出し中のワーカーを先に終了し、一時デコードは全読み出しの後に回収する
+        self._search_executor.shutdown(wait=True, cancel_futures=True)
         self._stack.close()
         self._index = None
         self._is_closed = True
@@ -296,9 +334,29 @@ class Canceller:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         # 完成した出力だけを保存先へ反映し、処理途中で失敗した場合は元のファイルを保つ
         with (
-            AudioSource(input_path) as source,
+            AudioSource(
+                input_path,
+                on_decode=lambda completed: report_progress(
+                    self._on_progress_detail,
+                    ProgressUpdate(
+                        'decode',
+                        completed,
+                        unit='microseconds',
+                        step='Decode input',
+                        detail=input_path.name,
+                    ),
+                ),
+            ) as source,
             TemporaryDirectory(prefix='.voisolate-', dir=output_path.parent) as temporary,
         ):
+            report_progress(
+                self._on_progress_detail,
+                ProgressUpdate(
+                    'decode',
+                    detail=f'{source.sample_rate:,} Hz · {source.channels} channels · {source.frames / source.sample_rate:.2f}s',
+                    status='completed',
+                ),
+            )
             temporary_path = Path(temporary) / 'output.wav'
             with sf.SoundFile(
                 temporary_path,
@@ -337,7 +395,21 @@ class Canceller:
             for reference in self._references
         ]
         if self._index is None and len(self._references) > 0:
-            self._index = ReferenceIndex(self._references)
+            self._index = ReferenceIndex(
+                self._references, executor=self._search_executor, on_progress_detail=self._on_progress_detail
+            )
+        elif self._index is not None:
+            report_progress(
+                self._on_progress_detail,
+                ProgressUpdate(
+                    'references',
+                    len(self._references),
+                    len(self._references),
+                    'references',
+                    detail='Reusing prepared references',
+                    status='completed',
+                ),
+            )
 
         def search_progress(fraction: float) -> None:
             """
@@ -364,8 +436,24 @@ class Canceller:
         # 減算を試してから次の参照を探す順序を避け、入力全体の位置関係を先に確定する
         scenes: list[MatchedScene] = []
         if self._index is not None:
-            anchors = TimelineAlignment.collect(source, self._references, self._index, search_progress)
-            scenes = TimelineAlignment.locate(source, self._references, anchors, alignment_progress)
+            anchors = TimelineAlignment.collect(
+                source,
+                self._references,
+                self._index,
+                search_progress,
+                executor=self._search_executor,
+                on_progress_detail=self._on_progress_detail,
+            )
+            # 長い波形の比較は独立した30秒区間へ分かれるため、利用可能なコアへ配る
+            with ThreadPoolExecutor(max_workers=self._cpu_workers) as executor:
+                scenes = TimelineAlignment.locate(
+                    source,
+                    self._references,
+                    anchors,
+                    alignment_progress,
+                    executor=executor,
+                    on_progress_detail=self._on_progress_detail,
+                )
         regions: list[Region] = []
         input_peak = 0.0
         output_peak = 0.0
@@ -391,6 +479,18 @@ class Canceller:
             if removed is not None:
                 removed_energy += float(np.sum(removed.astype(np.float64) ** 2))
             emitted += len(output)
+            report_progress(
+                self._on_progress_detail,
+                ProgressUpdate(
+                    'subtract',
+                    emitted,
+                    source.frames,
+                    'samples',
+                    'Write processed audio',
+                    detail=f'Audio: {emitted / source.sample_rate:.2f}/{source.frames / source.sample_rate:.2f}s',
+                    status='completed' if emitted == source.frames else 'running',
+                ),
+            )
             if progress is not None:
                 # 参照なしでは読み出しと出力だけなので、出力したサンプル数を全処理の進捗にする
                 completed = emitted if self._index is None else round(source.frames / 2 + emitted / 2)
@@ -407,17 +507,102 @@ class Canceller:
             )
             for scene in scenes
         )
-        available_cpus = os.process_cpu_count() or 1
-        process_workers = min(3, window_count, max(1, available_cpus // 4))
-        band_workers = (
-            min(4, max(1, available_cpus // process_workers)) if process_workers > 1 else min(8, available_cpus)
-        )
+        process_workers = min(max(1, window_count), self._cpu_workers)
+        band_workers = min(8, max(1, self._cpu_workers // process_workers))
+        completed_windows = 0
+        report_progress(self._on_progress_detail, ProgressUpdate('subtract', total=window_count, unit='windows'))
         # 複数の窓があるときだけ子プロセスを使い、短い入力では起動時間とメモリの増加を避ける
         ## loky は呼び出し元の main ガードを必要としないため、スクリプトや Notebook からのライブラリ利用を保てる
-        executor = ProcessPoolExecutor(max_workers=process_workers) if process_workers > 1 else None
+        # 行列演算の内部スレッドは子プロセスごとに1本へ固定し、窓と帯域へ CPU を配分する
+        executor = (
+            ProcessPoolExecutor(
+                max_workers=process_workers,
+                env={
+                    'OPENBLAS_NUM_THREADS': '1',
+                    'OMP_NUM_THREADS': '1',
+                    'MKL_NUM_THREADS': '1',
+                },
+            )
+            if process_workers > 1
+            else None
+        )
+
+        def prepare_windows() -> Iterator[tuple[int, int, Audio, Audio, list[Audio] | None]]:
+            """
+            シーンをまたいで窓を順番に読み、並列計算に渡す波形を作る。
+
+            Yields:
+                tuple[int, int, Audio, Audio, list[Audio] | None]: 開始・終了サンプル、入力、整列した参照、位置ごとの参照
+            """
+
+            for scene in scenes:
+                positions = {(match.reference_index, match.offset_seconds, match.rate_ratio) for match in scene.matches}
+                for first in range(scene.start_sample, scene.stop_sample, hop_length):
+                    stop = min(scene.stop_sample, first + window_length)
+                    target = source.read(first, stop)
+                    aligned = TimelineAlignment.sample(
+                        scene,
+                        self._references,
+                        first - left_context,
+                        stop + self.filter_taps // 2,
+                        source.sample_rate,
+                    )
+                    # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
+                    ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
+                    aligned = aligned[left_context : left_context + len(target)]
+                    separate: list[Audio] | None = None
+                    if len(positions) > 1:
+                        separated = TimelineAlignment.sample(
+                            scene,
+                            self._references,
+                            first - left_context,
+                            stop + self.filter_taps // 2,
+                            source.sample_rate,
+                            should_separate_positions=True,
+                        )[left_context : left_context + len(target)]
+                        channels = self._references[scene.matches[0].reference_index].channels
+                        separate = [
+                            separated[:, index : index + channels] for index in range(0, separated.shape[1], channels)
+                        ]
+                    yield first, stop, target, aligned, separate
+                    # 末尾を含む窓より後ろは同じサンプルを再度処理するため、最初の末尾窓で止める
+                    if stop == scene.stop_sample:
+                        break
+
+        windows = prepare_windows()
+        pending: deque[tuple[int, int, Audio, Future]] = deque()
+
+        def wait_for_window(future: Future) -> Audio:
+            """
+            先頭の窓を待つ間も完了数を通知し、合成は送信順で行う。
+
+            Args:
+                future (Future): 次に合成する窓の推定処理
+
+            Returns:
+                Audio: その窓から減算する参照成分
+            """
+
+            if self._on_progress_detail is not None:
+                while True:
+                    # 完了した別の窓も数え、遅い先頭の窓を待つ間の進捗を表示する
+                    finished = sum(item[3].done() and item[3].exception() is None for item in pending)
+                    finished += int(future.done() and future.exception() is None)
+                    report_progress(
+                        self._on_progress_detail,
+                        ProgressUpdate('subtract', completed_windows + finished, window_count, 'windows'),
+                    )
+                    if future.done():
+                        break
+                    wait((future,), timeout=0.1)
+            return future.result()
+
         # シーンのない範囲も同じサンプル位置へ出力し、出力長と元波形のピークを保持する
         try:
             for scene_index, scene in enumerate(scenes):
+                scene_windows = 1 + max(
+                    0, (scene.stop_sample - scene.start_sample - window_length + hop_length - 1) // hop_length
+                )
                 if emitted < scene.start_sample:
                     regions.append(Region(emitted, scene.start_sample, 'skipped', 'no_reference_match'))
                     for first in range(emitted, scene.start_sample, window_length):
@@ -441,6 +626,7 @@ class Canceller:
                         prediction (Audio): 入力窓から減算する参照成分
                     """
 
+                    nonlocal completed_windows
                     # 係数の推定範囲は重ねるが、減算の適用範囲はシーン全体で保つ
                     weight = np.sin(np.pi * (np.arange(len(target)) + 0.5) / window_length).astype(np.float32) ** 2
                     if first == scene.start_sample:
@@ -476,6 +662,7 @@ class Canceller:
                             match_input_energy[match_index] += np.sum(target[start:last].astype(np.float64) ** 2)
                             match_removed_energy[match_index] += np.sum(removed[start:last].astype(np.float64) ** 2)
                     emit(target[:emit_length], removed)
+                    completed_windows += 1
                     if is_last is False:
                         # 重なる後半の推定だけを保持し、長いシーンでも作業波形の大きさを一定にする
                         correction[:-hop_length] = correction[hop_length:]
@@ -483,35 +670,9 @@ class Canceller:
                         weights[:-hop_length] = weights[hop_length:]
                         weights[-hop_length:] = 0
 
-                pending: deque[tuple[int, int, Audio, Future]] = deque()
-                for first in range(scene.start_sample, scene.stop_sample, hop_length):
-                    stop = min(scene.stop_sample, first + window_length)
-                    target = source.read(first, stop)
-                    aligned = TimelineAlignment.sample(
-                        scene,
-                        self._references,
-                        first - left_context,
-                        stop + self.filter_taps // 2,
-                        source.sample_rate,
-                    )
-                    # 精密に整列した参照はそのまま使い、音量が変わる前提で音色と音量を一緒に推定する
-                    ## 先に音量一定の FIR を挟むと、フェードや時刻調整の誤差まで音色へ取り込んでしまう
-                    aligned = aligned[left_context : left_context + len(target)]
-                    separate: list[Audio] | None = None
-                    if len(reference_positions) > 1:
-                        separated = TimelineAlignment.sample(
-                            scene,
-                            self._references,
-                            first - left_context,
-                            stop + self.filter_taps // 2,
-                            source.sample_rate,
-                            should_separate_positions=True,
-                        )[left_context : left_context + len(target)]
-                        channels = self._references[scene.matches[0].reference_index].channels
-                        separate = [
-                            separated[:, index : index + channels] for index in range(0, separated.shape[1], channels)
-                        ]
+                for _ in range(scene_windows):
                     if executor is None:
+                        first, stop, target, aligned, separate = next(windows)
                         prediction = _estimate_window(
                             target,
                             aligned,
@@ -522,35 +683,38 @@ class Canceller:
                             band_workers,
                         )
                         apply_window(first, stop, target, prediction)
-                    else:
-                        # 送信待ちの配列も含めて最大ワーカー数に抑え、長い入力でも使用メモリを一定にする
-                        pending.append(
-                            (
-                                first,
-                                stop,
-                                target,
-                                executor.submit(
-                                    _estimate_window,
-                                    target,
-                                    aligned,
-                                    separate,
-                                    source.sample_rate,
-                                    self.is_aggressive,
-                                    self.filter_taps,
-                                    band_workers,
-                                ),
-                            )
+                        report_progress(
+                            self._on_progress_detail,
+                            ProgressUpdate('subtract', completed_windows, window_count, 'windows'),
                         )
-                        if len(pending) == process_workers:
-                            pending_first, pending_stop, pending_target, future = pending.popleft()
-                            apply_window(pending_first, pending_stop, pending_target, future.result())
-                    # 末尾を含む窓より後ろは同じサンプルを再度処理するため、最初の末尾窓で止める
-                    if stop == scene.stop_sample:
-                        break
-                # 完了順にかかわらず送信順で回収し、浮動小数点の加算順と出力順を保つ
-                while len(pending) > 0:
-                    pending_first, pending_stop, pending_target, future = pending.popleft()
-                    apply_window(pending_first, pending_stop, pending_target, future.result())
+                    else:
+                        # 次のシーンも先読みし、短いシーンが続いても各コアへ独立した窓を配る
+                        ## 送信待ちと完了待ちの配列を最大ワーカー数に抑え、長尺でも一定量だけ保持する
+                        while len(pending) < process_workers:
+                            prepared = next(windows, None)
+                            if prepared is None:
+                                break
+                            first, stop, target, aligned, separate = prepared
+                            pending.append(
+                                (
+                                    first,
+                                    stop,
+                                    target,
+                                    executor.submit(
+                                        _estimate_window,
+                                        target,
+                                        aligned,
+                                        separate,
+                                        source.sample_rate,
+                                        self.is_aggressive,
+                                        self.filter_taps,
+                                        band_workers,
+                                    ),
+                                )
+                            )
+                        # 完了順にかかわらず送信順で回収し、浮動小数点の加算順と出力順を保つ
+                        pending_first, pending_stop, pending_target, future = pending.popleft()
+                        apply_window(pending_first, pending_stop, pending_target, wait_for_window(future))
                 # 細かな時刻調整も実際の参照位置として記録し、適用範囲に途切れがないことを示す
                 for match_index, match in enumerate(scene.matches):
                     regions.append(
@@ -589,6 +753,17 @@ class Canceller:
             regions.append(Region(emitted, source.frames, 'skipped', reason))
             for first in range(emitted, source.frames, window_length):
                 emit(source.read(first, min(source.frames, first + window_length)))
+        report_progress(
+            self._on_progress_detail,
+            ProgressUpdate(
+                'subtract',
+                window_count,
+                window_count,
+                'windows',
+                status='completed' if scenes else 'skipped',
+                detail='' if scenes else 'No matching references',
+            ),
+        )
         return CancellationResult(
             source.sample_rate,
             source.frames,

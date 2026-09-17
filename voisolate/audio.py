@@ -4,10 +4,11 @@ import errno
 import os
 import shutil
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import TracebackType
 from typing import Self
 
@@ -73,13 +74,20 @@ class AudioSource:
     ファイルと NumPy 波形に、区間読み出しと一時デコードの処理を提供する。
     """
 
-    def __init__(self, source: str | Path | Audio | ReferenceTracks, sample_rate: int | None = None) -> None:
+    def __init__(
+        self,
+        source: str | Path | Audio | ReferenceTracks,
+        sample_rate: int | None = None,
+        *,
+        on_decode: Callable[[int], None] | None = None,
+    ) -> None:
         """
         音声を開き、形状とサンプルレートを確認する。
 
         Args:
             source (str | Path | Audio | ReferenceTracks): 音声ファイル、float32 波形、または時刻がそろった複数の参照音声
             sample_rate (int | None): NumPy 波形のサンプルレート (ファイルでは指定不要)
+            on_decode (Callable[[int], None] | None): FFmpeg がデコードした音声の長さをマイクロ秒で受け取る通知先
         """
 
         # 配列は呼び出し元が所有し、区間読み出し時にコピーして変更から保護する
@@ -99,7 +107,7 @@ class AudioSource:
                 raise ValueError('ReferenceTracks requires at least two time-aligned audio files.')
             try:
                 for path in source.paths:
-                    self._tracks.append(AudioSource(path))
+                    self._tracks.append(AudioSource(path, on_decode=on_decode))
                 self.sample_rate = self._tracks[0].sample_rate
                 self.frames = min(round(track.frames * self.sample_rate / track.sample_rate) for track in self._tracks)
                 self.channels = sum(track.channels for track in self._tracks)
@@ -133,26 +141,50 @@ class AudioSource:
                 self._temporary = TemporaryDirectory(prefix='voisolate-decode-')
                 decoded_path = Path(self._temporary.name) / 'decoded.wav'
                 try:
-                    subprocess.run(
-                        [
-                            'ffmpeg',
-                            '-v',
-                            'error',
-                            '-nostdin',
-                            '-i',
-                            str(self.path),
-                            '-map',
-                            '0:a:0',
-                            '-vn',
-                            '-c:a',
-                            'pcm_f32le',
-                            str(decoded_path),
-                        ],
-                        capture_output=True,
-                        check=True,
-                    )
+                    command = [
+                        'ffmpeg',
+                        '-v',
+                        'error',
+                        '-nostdin',
+                        '-nostats',
+                        '-progress',
+                        'pipe:1',
+                        '-i',
+                        str(self.path),
+                        '-map',
+                        '0:a:0',
+                        '-vn',
+                        '-c:a',
+                        'pcm_f32le',
+                        str(decoded_path),
+                    ]
+                    # FFmpeg の出力時刻を読み、長いデコードでも処理済みの音声長を通知する
+                    ## エラー出力は別のファイルへ受け、進捗の読み取り中もデコーダーが書き込めるようにする
+                    with (
+                        TemporaryFile(mode='w+t') as errors,
+                        subprocess.Popen(
+                            command,
+                            stdout=subprocess.PIPE,
+                            stderr=errors,
+                            text=True,
+                        ) as process,
+                    ):
+                        assert process.stdout is not None
+                        try:
+                            for line in process.stdout:
+                                key, _, value = line.strip().partition('=')
+                                if key == 'out_time_us' and value.lstrip('-').isdigit() and on_decode is not None:
+                                    on_decode(max(0, int(value)))
+                            if process.wait() != 0:
+                                errors.seek(0)
+                                raise subprocess.CalledProcessError(process.returncode, command, stderr=errors.read())
+                        except BaseException:
+                            # 中断時は、この読み出しのために起動したデコーダーを終了して一時音声を回収する
+                            process.kill()
+                            process.wait()
+                            raise
                     self._file = sf.SoundFile(decoded_path)
-                except (OSError, subprocess.CalledProcessError, sf.LibsndfileError):
+                except BaseException:
                     self._temporary.cleanup()
                     self._temporary = None
                     raise
@@ -204,6 +236,31 @@ class AudioSource:
         if self._temporary is not None:
             self._temporary.cleanup()
             self._temporary = None
+
+    def reopen(self) -> Self:
+        """
+        同じ波形を独立した読み出し位置で参照する。
+
+        一時デコードと配列は元インスタンスが所有し、返した読み出し元を閉じるまで保持してください。
+
+        Returns:
+            Self: シーク位置を共有しない読み出し元
+        """
+
+        reader = copy(self)
+        reader._file = None
+        reader._tracks = []
+        reader._temporary = None
+        # デコード済み WAV も開き直し、並列処理ごとの再デコードを省く
+        try:
+            if self._file is not None:
+                reader._file = sf.SoundFile(self._file.name)
+            for track in self._tracks:
+                reader._tracks.append(track.reopen())
+        except BaseException:
+            reader.close()
+            raise
+        return reader
 
     def read(self, start: int, stop: int) -> Audio:
         """

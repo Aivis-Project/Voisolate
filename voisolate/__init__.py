@@ -2,6 +2,7 @@
 
 from voisolate.audio import ReferenceTracks
 from voisolate.canceller import CancellationResult, Canceller, Region, cancel, cancel_file
+from voisolate.progress import DetailedProgressCallback, ProgressUpdate
 from voisolate.separator import (
     SeparationMode,
     SeparationResult,
@@ -18,6 +19,8 @@ from voisolate.separator import (
 __all__ = [
     'CancellationResult',
     'Canceller',
+    'DetailedProgressCallback',
+    'ProgressUpdate',
     'ReferenceTracks',
     'Region',
     'SeparationMode',

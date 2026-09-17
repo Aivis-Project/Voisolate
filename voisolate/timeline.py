@@ -1,6 +1,7 @@
 """前後の波形一致から参照の対応範囲を決め、連続するシーンとして配置する。"""
 
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from itertools import pairwise
 
@@ -11,6 +12,7 @@ from scipy.ndimage import uniform_filter1d
 
 from voisolate.audio import Audio, AudioSource
 from voisolate.matching import Alignment, ReferenceCandidate, ReferenceIndex, WaveformAlignment
+from voisolate.progress import DetailedProgressCallback, ProgressUpdate, report_progress
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +69,9 @@ class TimelineAlignment:
         references: list[AudioSource],
         index: ReferenceIndex,
         progress: Callable[[float], None] | None = None,
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        on_progress_detail: DetailedProgressCallback | None = None,
     ) -> list[AlignmentAnchor]:
         """
         入力全体を検索し、複数の波形一致から確認できた時間対応を集める。
@@ -76,6 +81,8 @@ class TimelineAlignment:
             references (list[AudioSource]): 参照音声の一覧
             index (ReferenceIndex): 参照音声の検索用特徴
             progress (Callable[[float], None] | None): この処理の進捗率を受け取る関数
+            executor (ThreadPoolExecutor | None): 同じ検索窓の候補を検証する実行先 (None なら直列)
+            on_progress_detail (DetailedProgressCallback | None): 検索窓と候補の完了数を受け取る通知先
 
         Returns:
             list[AlignmentAnchor]: 減算の採否とは独立に確認した時間対応
@@ -84,8 +91,10 @@ class TimelineAlignment:
         anchors: list[AlignmentAnchor] = []
         recent: list[AlignmentAnchor] = []
         rate = source.sample_rate
+        starts = range(0, source.frames, max(1, round(rate * 2.5)))
+        report_progress(on_progress_detail, ProgressUpdate('search', total=len(starts), unit='windows'))
         # 5秒ずつ重ねて観測し、シーンの始まりと終わりが検索窓の境界へ重なっても拾えるようにする
-        for first in range(0, source.frames, max(1, round(rate * 2.5))):
+        for window_index, first in enumerate(starts):
             stop = min(source.frames, first + rate * 5)
             # 短い場面が混ざると5秒全体の検索特徴が変わるため、先頭の3秒でも位置を観測する
             # どちらも参照位置を集めるための観測であり、減算範囲は後からシーン全体で決める
@@ -103,17 +112,77 @@ class TimelineAlignment:
                         anchor.alignment.start_seconds + (position - anchor.input_seconds) * anchor.alignment.rate_ratio
                     )
                     candidates.insert(0, ReferenceCandidate(anchor.reference_index, expected, 1.0))
-                found: list[AlignmentAnchor] = []
-                for candidate in candidates:
-                    reference = references[candidate.reference_index]
-                    alignments = [WaveformAlignment.refine(target, rate, reference, candidate)]
-                    # 参照を少ないチャンネルへ混ぜた入力では、元のチャンネルごとに時刻調整が異なる場合がある
-                    ## 全チャンネルで最も強い一致だけを使うと、別のチャンネルに残る有効な位置が失われる
-                    if reference.channels > source.channels:
-                        alignments.extend(
-                            WaveformAlignment.refine(target, rate, reference, candidate, reference_channel=channel)
-                            for channel in range(reference.channels)
+
+                def refine_candidate(candidate: ReferenceCandidate) -> list[Alignment | None]:
+                    """
+                    独立した読み出し位置で、候補の全チャンネルの時間対応を求める。
+
+                    Args:
+                        candidate (ReferenceCandidate): 波形で一致を確認する検索候補
+
+                    Returns:
+                        list[Alignment | None]: 全体と、必要なら各参照チャンネルの対応
+                    """
+
+                    with references[candidate.reference_index].reopen() as reference:
+                        alignments = [WaveformAlignment.refine(target, rate, reference, candidate)]
+                        # 参照を少ないチャンネルへ混ぜた入力では、元のチャンネルごとに時刻調整が異なる場合がある
+                        ## 全チャンネルで最も強い一致だけを使うと、別のチャンネルに残る有効な位置が失われる
+                        if reference.channels > source.channels:
+                            alignments.extend(
+                                WaveformAlignment.refine(target, rate, reference, candidate, reference_channel=channel)
+                                for channel in range(reference.channels)
+                            )
+                        return alignments
+
+                detail = f'Position: {position:.2f}s · Window: {len(target) / rate:.2f}s'
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate('search', 0, len(candidates), 'candidates', 'Verify candidates', detail),
+                )
+                results: list[list[Alignment | None]] = [[] for _ in candidates]
+                # 完了数はすぐ通知し、候補の採否は入力順で判定して直近の一致を引き継ぐ
+                if executor is None:
+                    for candidate_index, candidate in enumerate(candidates):
+                        results[candidate_index] = refine_candidate(candidate)
+                        report_progress(
+                            on_progress_detail,
+                            ProgressUpdate(
+                                'search',
+                                candidate_index + 1,
+                                len(candidates),
+                                'candidates',
+                                'Verify candidates',
+                                detail,
+                            ),
                         )
+                else:
+                    futures = {
+                        executor.submit(refine_candidate, candidate): candidate_index
+                        for candidate_index, candidate in enumerate(candidates)
+                    }
+                    for completed, future in enumerate(as_completed(futures), 1):
+                        results[futures[future]] = future.result()
+                        report_progress(
+                            on_progress_detail,
+                            ProgressUpdate(
+                                'search', completed, len(candidates), 'candidates', 'Verify candidates', detail
+                            ),
+                        )
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate(
+                        'search',
+                        len(candidates),
+                        len(candidates),
+                        'candidates',
+                        'Verify candidates',
+                        detail,
+                        'completed',
+                    ),
+                )
+                found: list[AlignmentAnchor] = []
+                for candidate, alignments in zip(candidates, results):
                     # 位置を確認したチャンネルだけに参照を絞らず、減算では元の全チャンネルを使う
                     for alignment in alignments:
                         if alignment is None:
@@ -145,6 +214,10 @@ class TimelineAlignment:
                     recent = recent[:2]
             if progress is not None:
                 progress(min(1.0, (first + rate * 2.5) / source.frames))
+            report_progress(on_progress_detail, ProgressUpdate('search', window_index + 1, len(starts), 'windows'))
+        report_progress(
+            on_progress_detail, ProgressUpdate('search', len(starts), len(starts), 'windows', status='completed')
+        )
         return anchors
 
     @staticmethod
@@ -323,6 +396,8 @@ class TimelineAlignment:
         stop: int,
         *,
         is_fine: bool = False,
+        executor: ThreadPoolExecutor | None = None,
+        on_progress_detail: DetailedProgressCallback | None = None,
     ) -> NDArray[np.float64]:
         """
         指定した時間対応を一定量ずつ読み、対応範囲の一致度だけを保持する。
@@ -334,27 +409,66 @@ class TimelineAlignment:
             first (int): 入力の開始サンプル
             stop (int): 入力の終了サンプル
             is_fine (bool): シーン内の短い時刻調整を調べるか
+            executor (ThreadPoolExecutor | None): 独立した30秒区間を比較する実行先 (None なら直列)
+            on_progress_detail (DetailedProgressCallback | None): 比較済み区間数の通知先
 
         Returns:
             NDArray[np.float64]: 指定範囲の一致度
         """
 
-        chunks: list[NDArray[np.float64]] = []
         rate = source.sample_rate
         step = max(1, round(rate * (0.05 if is_fine is True else 0.25)))
         chunk_length = step * max(1, round(rate * 30 / step))
+        positions = range(first, stop, chunk_length)
+        chunks = [np.empty(0, dtype=np.float64) for _ in positions]
+        detail = f'Range: {first / rate:.2f}–{stop / rate:.2f}s'
+        report_progress(
+            on_progress_detail, ProgressUpdate('align', 0, len(positions), 'blocks', 'Compare audio', detail)
+        )
+
+        def observe_chunk(position: int) -> NDArray[np.float64]:
+            """
+            区間ごとのフィルタ境界を保ち、独立した読み出し元で一致度を求める。
+
+            Args:
+                position (int): 比較する30秒区間の開始サンプル
+
+            Returns:
+                NDArray[np.float64]: 区間内の各観測点での一致度
+            """
+
+            with source.reopen() as target_source, reference.reopen() as reference_source:
+                last = min(stop, position + chunk_length)
+                target = target_source.read(position, last)
+                aligned = WaveformAlignment.sample(
+                    reference_source,
+                    track.offset_seconds + position / rate * track.rate_ratio,
+                    len(target),
+                    rate,
+                    track.rate_ratio,
+                )
+                return cls.correlations(target, aligned, rate, track.channel_mapping, is_fine=is_fine)
+
         # 長尺でも元波形を常駐させず、入力と参照を最大30秒ずつ比較する
-        for position in range(first, stop, chunk_length):
-            last = min(stop, position + chunk_length)
-            target = source.read(position, last)
-            aligned = WaveformAlignment.sample(
-                reference,
-                track.offset_seconds + position / rate * track.rate_ratio,
-                len(target),
-                rate,
-                track.rate_ratio,
-            )
-            chunks.append(cls.correlations(target, aligned, rate, track.channel_mapping, is_fine=is_fine))
+        if executor is None or len(positions) == 1:
+            for index, position in enumerate(positions):
+                chunks[index] = observe_chunk(position)
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate('align', index + 1, len(positions), 'blocks', 'Compare audio', detail),
+                )
+        else:
+            futures = {executor.submit(observe_chunk, position): index for index, position in enumerate(positions)}
+            for completed, future in enumerate(as_completed(futures), 1):
+                chunks[futures[future]] = future.result()
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate('align', completed, len(positions), 'blocks', 'Compare audio', detail),
+                )
+        report_progress(
+            on_progress_detail,
+            ProgressUpdate('align', len(positions), len(positions), 'blocks', 'Compare audio', detail, 'completed'),
+        )
         return np.concatenate(chunks)
 
     @staticmethod
@@ -513,6 +627,9 @@ class TimelineAlignment:
         references: list[AudioSource],
         anchors: list[AlignmentAnchor],
         progress: Callable[[float], None] | None = None,
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        on_progress_detail: DetailedProgressCallback | None = None,
     ) -> list[MatchedScene]:
         """
         観測した参照位置を前後へ延ばし、入力全体のシーンと細かい時間対応を確定する。
@@ -522,13 +639,19 @@ class TimelineAlignment:
             references (list[AudioSource]): 参照音声の一覧
             anchors (list[AlignmentAnchor]): 入力全体から独立に集めた位置の観測
             progress (Callable[[float], None] | None): この処理の進捗率を受け取る関数
+            executor (ThreadPoolExecutor | None): 独立した音声区間を比較する実行先 (None なら直列)
+            on_progress_detail (DetailedProgressCallback | None): 位置合わせの処理数を受け取る通知先
 
         Returns:
             list[MatchedScene]: 入力の時刻順に並ぶ、連続したシーンの対応
         """
 
+        report_progress(on_progress_detail, ProgressUpdate('align', detail='Group matching positions'))
         tracks = cls.consolidate(anchors)
         if len(tracks) == 0:
+            report_progress(
+                on_progress_detail, ProgressUpdate('align', detail='No matching references', status='skipped')
+            )
             return []
         groups: list[list[int]] = []
         for index in np.argsort([track.offset_seconds for track in tracks]).tolist():
@@ -552,6 +675,10 @@ class TimelineAlignment:
         block_count = (source.frames + block - 1) // block
         scores = np.zeros((len(tracks), block_count), dtype=np.float64)
         for group_index, group in enumerate(groups):
+            report_progress(
+                on_progress_detail,
+                ProgressUpdate('align', detail=f'Compare reference group {group_index + 1}/{len(groups)}'),
+            )
             times = [anchor.input_seconds for index in group for anchor in tracks[index].anchors]
             first_time, last_time = min(times), max(times)
             other_times = [
@@ -569,7 +696,9 @@ class TimelineAlignment:
             for index in group:
                 track = tracks[index]
                 reference = references[track.reference_index]
-                initial_scores = cls.observe(source, reference, track, first, stop)
+                initial_scores = cls.observe(
+                    source, reference, track, first, stop, executor=executor, on_progress_detail=on_progress_detail
+                )
                 selected: list[int] = []
                 corrections: list[tuple[float, float]] = []
                 # 強い一致を元レートで合わせ直し、弱い発話区間だけから生じた位置の誤差を除く
@@ -615,7 +744,9 @@ class TimelineAlignment:
                     ## チャンネル間の減算は許しつつ、係数を解く行列の条件数を最大11に抑える
                     ridge = max(float(np.trace(covariance)) * 0.1, 1e-12)
                     track.channel_mapping = np.linalg.solve(covariance + np.eye(reference.channels) * ridge, cross)
-                observations = cls.observe(source, reference, track, first, stop)
+                observations = cls.observe(
+                    source, reference, track, first, stop, executor=executor, on_progress_detail=on_progress_detail
+                )
                 scores[index, first // block : first // block + len(observations)] = observations**2
             if progress is not None:
                 progress((group_index + 1) / (len(groups) * 2))
@@ -624,6 +755,9 @@ class TimelineAlignment:
         path = cls.choose_path(np.concatenate((np.full((1, block_count), 0.06**2), group_scores)), has_absence=True)
         boundaries = np.r_[0, np.flatnonzero(np.diff(path)) + 1, len(path)].tolist()
         sample_boundaries = [min(source.frames, boundary * block) for boundary in boundaries]
+        report_progress(
+            on_progress_detail, ProgressUpdate('align', 0, len(boundaries) - 2, 'boundaries', 'Refine boundaries')
+        )
         for boundary_index in range(1, len(boundaries) - 1):
             boundary = boundaries[boundary_index]
             left_group = int(path[boundary - 1])
@@ -645,8 +779,16 @@ class TimelineAlignment:
                 sample_boundaries[boundary_index - 1],
                 sample_boundaries[boundary_index + 1],
             )
+            report_progress(
+                on_progress_detail,
+                ProgressUpdate('align', boundary_index, len(boundaries) - 2, 'boundaries', 'Refine boundaries'),
+            )
         scenes: list[MatchedScene] = []
         for scene_index, (first_block, _) in enumerate(pairwise(boundaries)):
+            report_progress(
+                on_progress_detail,
+                ProgressUpdate('align', detail=f'Align scene {scene_index + 1}/{len(boundaries) - 1}'),
+            )
             if path[first_block] == 0:
                 continue
             group = groups[int(path[first_block]) - 1]
@@ -656,7 +798,14 @@ class TimelineAlignment:
             fine_scores = np.stack(
                 [
                     cls.observe(
-                        source, references[tracks[index].reference_index], tracks[index], first, stop, is_fine=True
+                        source,
+                        references[tracks[index].reference_index],
+                        tracks[index],
+                        first,
+                        stop,
+                        is_fine=True,
+                        executor=executor,
+                        on_progress_detail=on_progress_detail,
                     )
                     ** 2
                     for index in group
@@ -667,6 +816,10 @@ class TimelineAlignment:
             matches: list[TimelineMatch] = []
             step = max(1, round(rate * 0.05))
             fine_samples = [min(stop, first + boundary * step) for boundary in fine_boundaries]
+            report_progress(
+                on_progress_detail,
+                ProgressUpdate('align', 0, len(fine_boundaries) - 2, 'boundaries', 'Refine scene boundaries'),
+            )
             for boundary_index in range(1, len(fine_boundaries) - 1):
                 boundary = fine_boundaries[boundary_index]
                 left = tracks[group[int(fine_path[boundary - 1])]]
@@ -679,6 +832,12 @@ class TimelineAlignment:
                     first + boundary * step,
                     fine_samples[boundary_index - 1],
                     fine_samples[boundary_index + 1],
+                )
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate(
+                        'align', boundary_index, len(fine_boundaries) - 2, 'boundaries', 'Refine scene boundaries'
+                    ),
                 )
             # 減算範囲は保ったまま、場面内での短い遅延調整を参照の時間対応として記録する
             for match_index, (start_index, _) in enumerate(pairwise(fine_boundaries)):
@@ -700,6 +859,9 @@ class TimelineAlignment:
             scenes.append(MatchedScene(first, stop, tuple(matches)))
             if progress is not None:
                 progress(0.5 + (scene_index + 1) / (2 * (len(boundaries) - 1)))
+        report_progress(
+            on_progress_detail, ProgressUpdate('align', detail=f'{len(scenes)} matched scenes', status='completed')
+        )
         return scenes
 
     @staticmethod

@@ -1,7 +1,10 @@
 """低解像度の特徴で参照を探し、波形で時刻と微小なずれを合わせる。"""
 
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import combinations
+from queue import SimpleQueue
 from typing import cast
 
 import numpy as np
@@ -9,6 +12,7 @@ import soxr
 from scipy import fft, signal
 
 from voisolate.audio import Audio, AudioSource
+from voisolate.progress import DetailedProgressCallback, ProgressUpdate, report_progress
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,16 +47,89 @@ class ReferenceIndex:
     FRAME_LENGTH = 512
     HOP_LENGTH = 400
 
-    def __init__(self, sources: list[AudioSource]) -> None:
+    def __init__(
+        self,
+        sources: list[AudioSource],
+        *,
+        executor: ThreadPoolExecutor | None = None,
+        on_progress_detail: DetailedProgressCallback | None = None,
+    ) -> None:
         """
         参照ごとの帯域特徴と、検索に使う周波数変換を作る。
 
         Args:
             sources (list[AudioSource]): 開いている参照音声の一覧
+            executor (ThreadPoolExecutor | None): 参照ごとの特徴抽出に使う実行先 (None なら直列)
+            on_progress_detail (DetailedProgressCallback | None): 特徴抽出と準備完了の通知先
         """
 
         # 各参照の特徴だけを保持し、細かい位置合わせでは元の音声を区間読み出しする
-        self.features = [self.extract(source, 0, source.frames / source.sample_rate) for source in sources]
+        self.features = [np.empty((0, 16), dtype=np.float32) for _ in sources]
+        feature_counts = [
+            max(1, int(np.ceil(source.frames / source.sample_rate * self.FEATURE_RATE))) for source in sources
+        ]
+        completed_features = [0] * len(sources)
+        updates: SimpleQueue[tuple[int, int]] = SimpleQueue()
+        report_progress(on_progress_detail, ProgressUpdate('references', total=len(sources), unit='references'))
+
+        def extract_reference(index: int) -> Audio:
+            """
+            参照ごとに独立した読み出し元を使い、抽出済みフレーム数を通知する。
+
+            Args:
+                index (int): 入力順での参照の位置
+
+            Returns:
+                Audio: 参照の検索用特徴
+            """
+
+            with sources[index].reopen() as source:
+                return self.extract(
+                    source,
+                    0,
+                    source.frames / source.sample_rate,
+                    progress=lambda completed, total: updates.put((index, completed)),
+                )
+
+        def report_features() -> None:
+            """ワーカーから届いた処理数を呼び出し元のスレッドで集計する。"""
+
+            while not updates.empty():
+                index, completed = updates.get_nowait()
+                completed_features[index] = completed
+                total = sum(feature_counts)
+                done = sum(completed_features)
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate(
+                        'references',
+                        done,
+                        total,
+                        'feature frames',
+                        step='Extract features',
+                        detail=sources[index].paths[0].name if sources[index].paths else '',
+                        status='completed' if done == total else 'running',
+                    ),
+                )
+
+        # 完了順に通知しても、特徴の配置は入力順へ戻して参照の優先順位を保つ
+        if executor is None:
+            for index in range(len(sources)):
+                self.features[index] = extract_reference(index)
+                report_features()
+                report_progress(on_progress_detail, ProgressUpdate('references', index + 1, len(sources), 'references'))
+        else:
+            futures = {executor.submit(extract_reference, index): index for index in range(len(sources))}
+            pending = set(futures)
+            while pending:
+                finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                report_features()
+                for future in finished:
+                    self.features[futures[future]] = future.result()
+                report_progress(
+                    on_progress_detail,
+                    ProgressUpdate('references', len(futures) - len(pending), len(sources), 'references'),
+                )
         # 5秒窓までの相互相関に必要な FFT 長を参照ごとに決め、検索中に使い回す
         self.fft_lengths = [
             cast(int, fft.next_fast_len(len(features) + self.FEATURE_RATE * 5)) for features in self.features
@@ -68,9 +145,20 @@ class ReferenceIndex:
         self.squared_sums = [
             np.pad(np.cumsum(np.sum(features.astype(np.float64) ** 2, axis=1)), (1, 0)) for features in self.features
         ]
+        report_progress(
+            on_progress_detail,
+            ProgressUpdate('references', len(sources), len(sources), 'references', status='completed'),
+        )
 
     @classmethod
-    def extract(cls, source: AudioSource, start_seconds: float, duration_seconds: float) -> Audio:
+    def extract(
+        cls,
+        source: AudioSource,
+        start_seconds: float,
+        duration_seconds: float,
+        *,
+        progress: Callable[[int, int], None] | None = None,
+    ) -> Audio:
         """
         音声の帯域ごとの対数パワーを、一定の時間間隔で取り出す。
 
@@ -78,6 +166,7 @@ class ReferenceIndex:
             source (AudioSource): 開いている音声
             start_seconds (float): 特徴を求める先頭時刻
             duration_seconds (float): 対象の長さ
+            progress (Callable[[int, int], None] | None): 抽出済みフレーム数と全フレーム数の通知先
 
         Returns:
             Audio: 時間、16帯域の順に並ぶ float32 の特徴
@@ -112,6 +201,8 @@ class ReferenceIndex:
             for band in range(16):
                 selected = (frequencies >= band_edges[band]) & (frequencies < band_edges[band + 1])
                 features[first : first + count, band] = np.log10(np.maximum(np.mean(power[selected], axis=0), 1e-12))
+            if progress is not None:
+                progress(first + count, frame_count)
         # フレーム全体の音量を引き、ダッキングとフェードの影響を小さくする
         features -= np.mean(features, axis=1, keepdims=True)
         return features
