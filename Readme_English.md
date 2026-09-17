@@ -26,7 +26,7 @@ uv build --wheel
 uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 ```
 
-Model inference runs on NVIDIA GPUs or on the CPU. A GPU is recommended for long recordings.  
+Model inference runs on NVIDIA GPUs, Apple Silicon (MPS), or the CPU. A GPU is recommended for long recordings.  
 Reference matching and cancellation always run on the CPU.  
 Cancellation reserves one CPU core when choosing its worker count. Actual concurrency depends on the stage and available audio segments.  
 `uv sync` installs the CUDA 13.0 build of PyTorch on Windows x64 and Linux x64.  
