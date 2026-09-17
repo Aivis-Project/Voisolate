@@ -2,6 +2,7 @@
 
 import errno
 import shutil
+import subprocess
 import threading
 from io import StringIO
 from pathlib import Path
@@ -215,6 +216,35 @@ def test_separator_keeps_legacy_callback_and_reports_saved_outputs(tmp_path: Pat
     assert saved[-1].completed == saved[-1].total == 2
     assert result.output_path is not None and result.output_path.exists()
     assert all(Path(update.detail).exists() for update in saved if update.step == 'Write FLAC')
+
+
+def test_separator_decodes_m4a_again_when_building_instrumental(tmp_path: Path) -> None:
+    """元入力が libsndfile 非対応でも、両ステムの保存まで共通のデコーダーで処理する。"""
+
+    wav_path = tmp_path / 'input.wav'
+    source = tmp_path / 'input.m4a'
+    audio = np.linspace(-0.25, 0.25, 44100, dtype=np.float32)[:, None]
+    sf.write(wav_path, audio, 44100, subtype='FLOAT')
+    subprocess.run(
+        ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(wav_path), '-c:a', 'aac', str(source)],
+        check=True,
+    )
+
+    def copy_decoded_audio(input_path: Path, output_path: Path) -> None:
+        with AudioSource(input_path) as decoded:
+            sf.write(output_path, decoded.read(0, decoded.frames), decoded.sample_rate, subtype='FLOAT')
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = copy_decoded_audio
+        with Separator(mode='separate') as separator:
+            result = separator.separate_file(source, stem='both')
+
+    assert result.output_path is not None
+    assert result.output_path == tmp_path / 'input.voisolate-separate.flac'
+    assert result.output_path.exists()
+    assert (tmp_path / 'input.voisolate-separate-inst.flac').exists()
+    assert result.instrumental is not None
+    assert float(np.max(np.abs(result.instrumental))) == 0.0
 
 
 def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:

@@ -641,12 +641,13 @@ def _read_audio(
         tuple[Audio, int]: float32 波形とサンプルレート
     """
 
-    with sf.SoundFile(path) as source:
+    # 入力形式を限定せず、libsndfile で読めない音声も AudioSource の FFmpeg デコードへ渡す
+    with AudioSource(path) as source:
         audio = np.empty((source.frames, source.channels), dtype=np.float32)
         report_progress(on_progress_detail, ProgressUpdate(stage, 0, source.frames, 'samples', 'Read audio', path.name))
-        for first in range(0, source.frames, source.samplerate * 5):
-            stop = min(source.frames, first + source.samplerate * 5)
-            audio[first:stop] = source.read(stop - first, dtype='float32', always_2d=True)
+        for first in range(0, source.frames, source.sample_rate * 5):
+            stop = min(source.frames, first + source.sample_rate * 5)
+            audio[first:stop] = source.read(first, stop)
             report_progress(
                 on_progress_detail, ProgressUpdate(stage, stop, source.frames, 'samples', 'Read audio', path.name)
             )
@@ -654,7 +655,7 @@ def _read_audio(
             on_progress_detail,
             ProgressUpdate(stage, source.frames, source.frames, 'samples', 'Read audio', path.name, 'completed'),
         )
-        return audio, source.samplerate
+        return audio, source.sample_rate
 
 
 def _resample_and_channels(audio: Audio, source_rate: int, target_rate: int, channels: int, frames: int) -> Audio:
