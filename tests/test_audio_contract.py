@@ -159,14 +159,15 @@ def test_parallel_cancellation_keeps_audio_and_reports_real_counts(
 
 
 @pytest.mark.parametrize('width', [80, 120])
-def test_cli_status_labels_have_colons_and_do_not_round_up_completion(width: int) -> None:
-    """状態にコロンを付け、処理途中の丸めで完了と表示することを防ぐ。"""
+def test_cli_status_does_not_round_up_or_restart_completed_stages(width: int) -> None:
+    """処理途中を完了と表示せず、完了した工程を詳細通知で再開しない。"""
 
     stream = StringIO()
     terminal = Console(file=stream, width=width, color_system=None, force_terminal=True)
     with patch('voisolate.__main__.console', terminal):
         progress = CLIProgress(SeparationMode.Ensemble, Stem.Both, 1, 1)
         progress.update(ProgressUpdate('decode', status='completed'))
+        progress.update(ProgressUpdate('decode', step='Decode input'))
         progress.update(ProgressUpdate('search', 9999, 10000, 'windows'))
         terminal.print(progress.render())
         progress.finish_file('failed')
@@ -174,6 +175,7 @@ def test_cli_status_labels_have_colons_and_do_not_round_up_completion(width: int
     assert all(label in rendered for label in ('DONE:', 'RUN:', 'WAIT:', 'FAIL:'))
     assert '99.9%' in rendered
     assert '100.0%  9,999' not in rendered
+    assert progress.updates['decode'].status == 'completed'
     assert 'Elapsed:' in rendered
     assert max(len(line) for line in rendered.splitlines()) <= width
 

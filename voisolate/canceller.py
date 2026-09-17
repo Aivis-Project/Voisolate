@@ -339,7 +339,7 @@ class Canceller:
                 on_decode=lambda completed: report_progress(
                     self._on_progress_detail,
                     ProgressUpdate(
-                        'decode',
+                        'subtract',
                         completed,
                         unit='microseconds',
                         step='Decode input',

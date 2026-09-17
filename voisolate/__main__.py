@@ -131,10 +131,11 @@ class CLIProgress:
 
         # 工程内の完了通知は補足欄だけへ反映し、工程全体の完了と区別する
         if update.step:
+            current = self.updates.get(update.stage)
+            if current is not None and current.status in ('completed', 'skipped'):
+                return
             self.details[update.stage] = update
             self.updates.setdefault(update.stage, ProgressUpdate(update.stage))
-            if update.status == 'running' and self.updates[update.stage].status != 'running':
-                self.updates[update.stage] = ProgressUpdate(update.stage)
         else:
             previous = self.updates.get(update.stage)
             # 工程完了だけの通知でも、最後に確認したチャンク数を表示に残す
