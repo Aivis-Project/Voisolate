@@ -343,7 +343,7 @@ class Separator:
             target = Path(temporary) / 'output.flac'
             sf.write(source, array, sample_rate, subtype='FLOAT')
             # 量子化前の float32 波形を返すため、作業フォルダの WAV を読んでから片付ける
-            result, work = self._separate_to_files(
+            result, work, vocals_path = self._separate_to_files(
                 source,
                 target,
                 overwrite=True,
@@ -353,9 +353,9 @@ class Separator:
                 keep_intermediate=False,
             )
             if self.mode is SeparationMode.Subtract:
-                result.audio, _ = _read_audio(work / 'subtracted.wav')
+                result.audio, _ = _read_audio(vocals_path)
             else:
-                result.vocals, _ = _read_audio(work / 'vocals.wav')
+                result.vocals, _ = _read_audio(vocals_path)
                 result.audio = result.vocals
                 if Stem(stem) is not Stem.Vocals:
                     result.instrumental, _ = _read_audio(work / 'instrumental.wav')
@@ -389,7 +389,7 @@ class Separator:
             SeparationResult: 保存先と処理情報 (波形は含まない。float32 の波形が必要なら separate() を使う)
         """
 
-        result, work = self._separate_to_files(
+        result, work, _ = self._separate_to_files(
             input_path,
             output_path,
             overwrite=overwrite,
@@ -411,7 +411,7 @@ class Separator:
         stem: Stem | str,
         output_dir: str | Path | None,
         keep_intermediate: bool,
-    ) -> tuple[SeparationResult, Path]:
+    ) -> tuple[SeparationResult, Path, Path]:
         """
         各工程の音声を作業フォルダの float32 WAV として進め、完成した FLAC を配置する。
 
@@ -428,7 +428,7 @@ class Separator:
             keep_intermediate (bool): 各工程の音声も保存するか
 
         Returns:
-            tuple[SeparationResult, Path]: 波形を含まない処理結果と、工程の WAV が残る作業フォルダ
+            tuple[SeparationResult, Path, Path]: 波形を含まない処理結果、工程の WAV が残る作業フォルダ、保存に使った声 (subtract では減算後) の WAV
         """
 
         if self._is_closed:
@@ -483,6 +483,7 @@ class Separator:
         reference_applied = False
         output_rate: int
         model_input = input_path
+        vocals_path = input_path
         if self._canceller is not None:
             model_input = work / 'subtracted.wav'
             if manifest is not None and 'reference_applied' in manifest and model_input.exists():
@@ -516,6 +517,7 @@ class Separator:
                 )
             report_progress(self._on_progress_detail, ProgressUpdate('save', 1, 1, 'files', status='completed'))
             self._progress('save', str(output_path))
+            vocals_path = model_input
         else:
             vocals_path, output_rate, stages = self._run_models(model_input, work, input_path.name)
             report_progress(self._on_progress_detail, ProgressUpdate('save', detail='Prepare output audio'))
@@ -612,7 +614,7 @@ class Separator:
             output_path=output_path,
             reference_applied=reference_applied,
         )
-        return result, work
+        return result, work, vocals_path
 
     def _stage_conditions(self, input_path: Path) -> dict[str, Any]:
         """

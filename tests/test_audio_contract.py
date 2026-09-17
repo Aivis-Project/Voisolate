@@ -1232,3 +1232,25 @@ def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> No
             with pytest.raises(ValueError, match='No reference matched'):
                 separator.separate_file(input_path)
     assert work_directory_for(input_path, 'subtract').exists() is False
+
+
+def test_separate_array_matches_input_format_for_both_stems(tmp_path: Path) -> None:
+    """separate() で入力形式へ戻す指定をしたとき、声とインストの配列が同じ形式で返る。"""
+
+    audio = np.asarray(np.linspace(-0.25, 0.25, 16000 * 2), dtype=np.float32)[:, None]
+
+    def half(input_path: Path, output_path: Path) -> None:
+        import soxr
+
+        decoded, rate = sf.read(input_path, dtype='float32', always_2d=True)
+        stereo = np.repeat(soxr.resample(decoded, rate, 44100), 2, axis=1)
+        sf.write(output_path, stereo * np.float32(0.5), 44100, subtype='FLOAT')
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = half
+        with Separator(mode='separate') as separator:
+            result = separator.separate(audio, 16000, should_match_input_format=True, stem='both')
+    assert result.sample_rate == 16000
+    assert result.vocals is not None and result.instrumental is not None
+    assert result.vocals.shape == result.instrumental.shape == audio.shape
+    np.testing.assert_allclose(result.vocals + result.instrumental, audio, atol=1e-6)
