@@ -1,10 +1,11 @@
 """低解像度の特徴で参照を探し、波形で時刻と微小なずれを合わせる。"""
 
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import combinations
 from queue import SimpleQueue
+from threading import Event
 from typing import cast
 
 import numpy as np
@@ -53,6 +54,7 @@ class ReferenceIndex:
         *,
         executor: ThreadPoolExecutor | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
+        cancel_event: Event | None = None,
     ) -> None:
         """
         参照ごとの帯域特徴と、検索に使う周波数変換を作る。
@@ -61,6 +63,7 @@ class ReferenceIndex:
             sources (list[AudioSource]): 開いている参照音声の一覧
             executor (ThreadPoolExecutor | None): 参照ごとの特徴抽出に使う実行先 (None なら直列)
             on_progress_detail (DetailedProgressCallback | None): 特徴抽出と準備完了の通知先
+            cancel_event (Event | None): 割り込み後の処理を高コストな処理単位の間で停止する通知
         """
 
         # 各参照の特徴だけを保持し、細かい位置合わせでは元の音声を区間読み出しする
@@ -83,12 +86,15 @@ class ReferenceIndex:
                 Audio: 参照の検索用特徴
             """
 
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             with sources[index].reopen() as source:
                 return self.extract(
                     source,
                     0,
                     source.frames / source.sample_rate,
                     progress=lambda completed, total: updates.put((index, completed)),
+                    cancel_event=cancel_event,
                 )
 
         def report_features() -> None:
@@ -121,15 +127,22 @@ class ReferenceIndex:
         else:
             futures = {executor.submit(extract_reference, index): index for index in range(len(sources))}
             pending = set(futures)
-            while pending:
-                finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
-                report_features()
-                for future in finished:
-                    self.features[futures[future]] = future.result()
-                report_progress(
-                    on_progress_detail,
-                    ProgressUpdate('references', len(futures) - len(pending), len(sources), 'references'),
-                )
+            try:
+                while pending:
+                    finished, pending = wait(pending, timeout=0.1, return_when=FIRST_COMPLETED)
+                    report_features()
+                    for future in finished:
+                        self.features[futures[future]] = future.result()
+                    report_progress(
+                        on_progress_detail,
+                        ProgressUpdate('references', len(futures) - len(pending), len(sources), 'references'),
+                    )
+            except BaseException:
+                if cancel_event is not None:
+                    cancel_event.set()
+                for future in pending:
+                    future.cancel()
+                raise
         # 5秒窓までの相互相関に必要な FFT 長を参照ごとに決め、検索中に使い回す
         self.fft_lengths = [
             cast(int, fft.next_fast_len(len(features) + self.FEATURE_RATE * 5)) for features in self.features
@@ -158,6 +171,7 @@ class ReferenceIndex:
         duration_seconds: float,
         *,
         progress: Callable[[int, int], None] | None = None,
+        cancel_event: Event | None = None,
     ) -> Audio:
         """
         音声の帯域ごとの対数パワーを、一定の時間間隔で取り出す。
@@ -167,6 +181,7 @@ class ReferenceIndex:
             start_seconds (float): 特徴を求める先頭時刻
             duration_seconds (float): 対象の長さ
             progress (Callable[[int, int], None] | None): 抽出済みフレーム数と全フレーム数の通知先
+            cancel_event (Event | None): 割り込み後の処理を30秒区間の間で停止する通知
 
         Returns:
             Audio: 時間、16帯域の順に並ぶ float32 の特徴
@@ -178,6 +193,8 @@ class ReferenceIndex:
         frequencies = np.fft.rfftfreq(cls.FRAME_LENGTH, 1 / cls.ANALYSIS_RATE)
         # 最大30秒ずつ読み、長い参照でも作業波形の大きさを一定に保つ
         for first in range(0, frame_count, cls.FEATURE_RATE * 30):
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             count = min(cls.FEATURE_RATE * 30, frame_count - first)
             sample_count = (count - 1) * cls.HOP_LENGTH + cls.FRAME_LENGTH
             chunk = source.read_resampled(
@@ -207,13 +224,16 @@ class ReferenceIndex:
         features -= np.mean(features, axis=1, keepdims=True)
         return features
 
-    def search(self, query: Audio, limit: int = 12) -> list[ReferenceCandidate]:
+    def search(
+        self, query: Audio, limit: int = 12, *, cancel_event: Event | None = None
+    ) -> list[ReferenceCandidate]:
         """
         入力の帯域特徴から、ファイルごとの似た区間を探す。
 
         Args:
             query (Audio): 5秒以下の入力窓の帯域特徴
             limit (int): 波形で再確認する候補の最大数
+            cancel_event (Event | None): 割り込み後の処理を参照ごとの検索の間で停止する通知
 
         Returns:
             list[ReferenceCandidate]: 類似度の高い順に並ぶ参照候補
@@ -227,6 +247,8 @@ class ReferenceIndex:
             return []
         candidates: list[ReferenceCandidate] = []
         for index, features in enumerate(self.features):
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             if len(features) < len(query):
                 continue
             length = self.fft_lengths[index]

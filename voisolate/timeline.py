@@ -1,9 +1,10 @@
 """前後の波形一致から参照の対応範囲を決め、連続するシーンとして配置する。"""
 
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from itertools import pairwise
+from threading import Event
 
 import numpy as np
 from numpy.typing import NDArray
@@ -72,6 +73,7 @@ class TimelineAlignment:
         *,
         executor: ThreadPoolExecutor | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
+        cancel_event: Event | None = None,
     ) -> list[AlignmentAnchor]:
         """
         入力全体を検索し、複数の波形一致から確認できた時間対応を集める。
@@ -83,6 +85,7 @@ class TimelineAlignment:
             progress (Callable[[float], None] | None): この処理の進捗率を受け取る関数
             executor (ThreadPoolExecutor | None): 同じ検索窓の候補を検証する実行先 (None なら直列)
             on_progress_detail (DetailedProgressCallback | None): 検索窓と候補の完了数を受け取る通知先
+            cancel_event (Event | None): 割り込み後の処理を高コストな処理単位の間で停止する通知
 
         Returns:
             list[AlignmentAnchor]: 減算の採否とは独立に確認した時間対応
@@ -95,6 +98,8 @@ class TimelineAlignment:
         report_progress(on_progress_detail, ProgressUpdate('search', total=len(starts), unit='windows'))
         # 5秒ずつ重ねて観測し、シーンの始まりと終わりが検索窓の境界へ重なっても拾えるようにする
         for window_index, first in enumerate(starts):
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             stop = min(source.frames, first + rate * 5)
             # 短い場面が混ざると5秒全体の検索特徴が変わるため、先頭の3秒でも位置を観測する
             # どちらも参照位置を集めるための観測であり、減算範囲は後からシーン全体で決める
@@ -104,8 +109,8 @@ class TimelineAlignment:
             for segment_first, segment_stop in segments:
                 target = source.read(segment_first, segment_stop)
                 position = segment_first / rate
-                query = index.extract(source, position, len(target) / rate)
-                candidates = index.search(query)
+                query = index.extract(source, position, len(target) / rate, cancel_event=cancel_event)
+                candidates = index.search(query, cancel_event=cancel_event)
                 # 検索特徴が追加された声に隠れても、直近の対応から進めた位置を波形で探す
                 for anchor in reversed(recent):
                     expected = (
@@ -124,15 +129,21 @@ class TimelineAlignment:
                         list[Alignment | None]: 全体と、必要なら各参照チャンネルの対応
                     """
 
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise CancelledError
                     with references[candidate.reference_index].reopen() as reference:
                         alignments = [WaveformAlignment.refine(target, rate, reference, candidate)]
                         # 参照を少ないチャンネルへ混ぜた入力では、元のチャンネルごとに時刻調整が異なる場合がある
                         ## 全チャンネルで最も強い一致だけを使うと、別のチャンネルに残る有効な位置が失われる
                         if reference.channels > source.channels:
-                            alignments.extend(
-                                WaveformAlignment.refine(target, rate, reference, candidate, reference_channel=channel)
-                                for channel in range(reference.channels)
-                            )
+                            for channel in range(reference.channels):
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise CancelledError
+                                alignments.append(
+                                    WaveformAlignment.refine(
+                                        target, rate, reference, candidate, reference_channel=channel
+                                    )
+                                )
                         return alignments
 
                 detail = f'Position: {position:.2f}s · Window: {len(target) / rate:.2f}s'
@@ -161,14 +172,21 @@ class TimelineAlignment:
                         executor.submit(refine_candidate, candidate): candidate_index
                         for candidate_index, candidate in enumerate(candidates)
                     }
-                    for completed, future in enumerate(as_completed(futures), 1):
-                        results[futures[future]] = future.result()
-                        report_progress(
-                            on_progress_detail,
-                            ProgressUpdate(
-                                'search', completed, len(candidates), 'candidates', 'Verify candidates', detail
-                            ),
-                        )
+                    try:
+                        for completed, future in enumerate(as_completed(futures), 1):
+                            results[futures[future]] = future.result()
+                            report_progress(
+                                on_progress_detail,
+                                ProgressUpdate(
+                                    'search', completed, len(candidates), 'candidates', 'Verify candidates', detail
+                                ),
+                            )
+                    except BaseException:
+                        if cancel_event is not None:
+                            cancel_event.set()
+                        for future in futures:
+                            future.cancel()
+                        raise
                 report_progress(
                     on_progress_detail,
                     ProgressUpdate(
@@ -398,6 +416,7 @@ class TimelineAlignment:
         is_fine: bool = False,
         executor: ThreadPoolExecutor | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
+        cancel_event: Event | None = None,
     ) -> NDArray[np.float64]:
         """
         指定した時間対応を一定量ずつ読み、対応範囲の一致度だけを保持する。
@@ -411,6 +430,7 @@ class TimelineAlignment:
             is_fine (bool): シーン内の短い時刻調整を調べるか
             executor (ThreadPoolExecutor | None): 独立した30秒区間を比較する実行先 (None なら直列)
             on_progress_detail (DetailedProgressCallback | None): 比較済み区間数の通知先
+            cancel_event (Event | None): 割り込み後の処理を30秒区間の間で停止する通知
 
         Returns:
             NDArray[np.float64]: 指定範囲の一致度
@@ -437,6 +457,8 @@ class TimelineAlignment:
                 NDArray[np.float64]: 区間内の各観測点での一致度
             """
 
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             with source.reopen() as target_source, reference.reopen() as reference_source:
                 last = min(stop, position + chunk_length)
                 target = target_source.read(position, last)
@@ -459,12 +481,19 @@ class TimelineAlignment:
                 )
         else:
             futures = {executor.submit(observe_chunk, position): index for index, position in enumerate(positions)}
-            for completed, future in enumerate(as_completed(futures), 1):
-                chunks[futures[future]] = future.result()
-                report_progress(
-                    on_progress_detail,
-                    ProgressUpdate('align', completed, len(positions), 'blocks', 'Compare audio', detail),
-                )
+            try:
+                for completed, future in enumerate(as_completed(futures), 1):
+                    chunks[futures[future]] = future.result()
+                    report_progress(
+                        on_progress_detail,
+                        ProgressUpdate('align', completed, len(positions), 'blocks', 'Compare audio', detail),
+                    )
+            except BaseException:
+                if cancel_event is not None:
+                    cancel_event.set()
+                for future in futures:
+                    future.cancel()
+                raise
         report_progress(
             on_progress_detail,
             ProgressUpdate('align', len(positions), len(positions), 'blocks', 'Compare audio', detail, 'completed'),
@@ -630,6 +659,7 @@ class TimelineAlignment:
         *,
         executor: ThreadPoolExecutor | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
+        cancel_event: Event | None = None,
     ) -> list[MatchedScene]:
         """
         観測した参照位置を前後へ延ばし、入力全体のシーンと細かい時間対応を確定する。
@@ -641,6 +671,7 @@ class TimelineAlignment:
             progress (Callable[[float], None] | None): この処理の進捗率を受け取る関数
             executor (ThreadPoolExecutor | None): 独立した音声区間を比較する実行先 (None なら直列)
             on_progress_detail (DetailedProgressCallback | None): 位置合わせの処理数を受け取る通知先
+            cancel_event (Event | None): 割り込み後の処理を高コストな処理単位の間で停止する通知
 
         Returns:
             list[MatchedScene]: 入力の時刻順に並ぶ、連続したシーンの対応
@@ -675,6 +706,8 @@ class TimelineAlignment:
         block_count = (source.frames + block - 1) // block
         scores = np.zeros((len(tracks), block_count), dtype=np.float64)
         for group_index, group in enumerate(groups):
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError
             report_progress(
                 on_progress_detail,
                 ProgressUpdate('align', detail=f'Compare reference group {group_index + 1}/{len(groups)}'),
@@ -697,7 +730,14 @@ class TimelineAlignment:
                 track = tracks[index]
                 reference = references[track.reference_index]
                 initial_scores = cls.observe(
-                    source, reference, track, first, stop, executor=executor, on_progress_detail=on_progress_detail
+                    source,
+                    reference,
+                    track,
+                    first,
+                    stop,
+                    executor=executor,
+                    on_progress_detail=on_progress_detail,
+                    cancel_event=cancel_event,
                 )
                 selected: list[int] = []
                 corrections: list[tuple[float, float]] = []
@@ -745,7 +785,14 @@ class TimelineAlignment:
                     ridge = max(float(np.trace(covariance)) * 0.1, 1e-12)
                     track.channel_mapping = np.linalg.solve(covariance + np.eye(reference.channels) * ridge, cross)
                 observations = cls.observe(
-                    source, reference, track, first, stop, executor=executor, on_progress_detail=on_progress_detail
+                    source,
+                    reference,
+                    track,
+                    first,
+                    stop,
+                    executor=executor,
+                    on_progress_detail=on_progress_detail,
+                    cancel_event=cancel_event,
                 )
                 scores[index, first // block : first // block + len(observations)] = observations**2
             if progress is not None:
@@ -806,6 +853,7 @@ class TimelineAlignment:
                         is_fine=True,
                         executor=executor,
                         on_progress_detail=on_progress_detail,
+                        cancel_event=cancel_event,
                     )
                     ** 2
                     for index in group

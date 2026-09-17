@@ -4,11 +4,12 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import TracebackType
 from typing import Any, Literal, Self
 
@@ -35,6 +36,7 @@ def _estimate_window(
     is_aggressive: bool,
     filter_taps: int,
     band_workers: int,
+    cancel_event: Event | None = None,
 ) -> Audio:
     """
     読み出し済みの1窓から減算成分を推定し、ファイルハンドルを持たない並列処理単位にする。
@@ -47,11 +49,14 @@ def _estimate_window(
         is_aggressive (bool): 残す声への影響を許容し、参照成分の除去を優先するか
         filter_taps (int): 複数位置の配合率を求める区間長の基準サンプル数
         band_workers (int): 同時に推定する周波数成分の上限
+        cancel_event (Event | None): 割り込み後の処理を推定段階の間で停止する通知
 
     Returns:
         Audio: 入力窓から減算する参照成分
     """
 
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError
     # チャンネル数が異なる参照は、全チャンネルを使って音色と音量を一緒に推定する
     ## 通常モードでは音色を短いインパルス応答へ絞り、独立した主声への追従を抑える
     ## 強力モードでは同じチャンネル数の単一参照も帯域ごとに推定する
@@ -65,6 +70,8 @@ def _estimate_window(
         )
     else:
         prediction = ReferenceFilter.refine(target, aligned, sample_rate)
+    if cancel_event is not None and cancel_event.is_set():
+        raise CancelledError
     # 同じシーンでも位置の切り替えと同時混在があるため、両方の推定を局所的に配合する
     ## 対応を確認した位置は主声の大きさにかかわらず保持し、参照ごとの寄与を推定する
     if separate is not None:
@@ -75,6 +82,8 @@ def _estimate_window(
             is_aggressive=is_aggressive,
             _max_workers=band_workers,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            raise CancelledError
         prediction = ReferenceMixing.blend(target, prediction, multiple, sample_rate, filter_taps)
     return prediction
 
@@ -388,6 +397,7 @@ class Canceller:
 
         if self._is_closed is True:
             raise ValueError('Canceller is closed.')
+        cancel_event = Event()
         started_at = time.perf_counter()
         # 複数トラックをまとめた参照は全ファイル名を記録し、単一ファイルの表現は維持する
         reference_names: list[str | tuple[str, ...]] = [
@@ -395,9 +405,16 @@ class Canceller:
             for reference in self._references
         ]
         if self._index is None and len(self._references) > 0:
-            self._index = ReferenceIndex(
-                self._references, executor=self._search_executor, on_progress_detail=self._on_progress_detail
-            )
+            try:
+                self._index = ReferenceIndex(
+                    self._references,
+                    executor=self._search_executor,
+                    on_progress_detail=self._on_progress_detail,
+                    cancel_event=cancel_event,
+                )
+            except BaseException:
+                cancel_event.set()
+                raise
         elif self._index is not None:
             report_progress(
                 self._on_progress_detail,
@@ -436,24 +453,34 @@ class Canceller:
         # 減算を試してから次の参照を探す順序を避け、入力全体の位置関係を先に確定する
         scenes: list[MatchedScene] = []
         if self._index is not None:
-            anchors = TimelineAlignment.collect(
-                source,
-                self._references,
-                self._index,
-                search_progress,
-                executor=self._search_executor,
-                on_progress_detail=self._on_progress_detail,
-            )
-            # 長い波形の比較は独立した30秒区間へ分かれるため、利用可能なコアへ配る
-            with ThreadPoolExecutor(max_workers=self._cpu_workers) as executor:
-                scenes = TimelineAlignment.locate(
+            try:
+                anchors = TimelineAlignment.collect(
                     source,
                     self._references,
-                    anchors,
-                    alignment_progress,
-                    executor=executor,
+                    self._index,
+                    search_progress,
+                    executor=self._search_executor,
                     on_progress_detail=self._on_progress_detail,
+                    cancel_event=cancel_event,
                 )
+            except BaseException:
+                cancel_event.set()
+                raise
+            # 長い波形の比較は独立した30秒区間へ分かれるため、利用可能なコアへ配る
+            with ThreadPoolExecutor(max_workers=self._cpu_workers) as executor:
+                try:
+                    scenes = TimelineAlignment.locate(
+                        source,
+                        self._references,
+                        anchors,
+                        alignment_progress,
+                        executor=executor,
+                        on_progress_detail=self._on_progress_detail,
+                        cancel_event=cancel_event,
+                    )
+                except BaseException:
+                    cancel_event.set()
+                    raise
         regions: list[Region] = []
         input_peak = 0.0
         output_peak = 0.0
@@ -671,6 +698,7 @@ class Canceller:
                             self.is_aggressive,
                             self.filter_taps,
                             band_workers,
+                            cancel_event,
                         )
                         apply_window(first, stop, target, prediction)
                         report_progress(
@@ -699,6 +727,7 @@ class Canceller:
                                         self.is_aggressive,
                                         self.filter_taps,
                                         band_workers,
+                                        cancel_event,
                                     ),
                                 )
                             )
@@ -735,6 +764,9 @@ class Canceller:
                             applied_ranges=((match.start_sample, match.stop_sample),),
                         )
                     )
+        except BaseException:
+            cancel_event.set()
+            raise
         finally:
             try:
                 if executor is not None:

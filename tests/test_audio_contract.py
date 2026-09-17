@@ -3,8 +3,10 @@
 import errno
 import shutil
 import threading
+from concurrent.futures import CancelledError
 from io import StringIO
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -30,6 +32,7 @@ from voisolate import (
 )
 from voisolate.__main__ import CLIProgress, app
 from voisolate.audio import Audio, AudioSource
+from voisolate.canceller import _estimate_window
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
 from voisolate.mixing import ReferenceMixing
@@ -156,6 +159,30 @@ def test_parallel_cancellation_keeps_audio_and_reports_real_counts(
         assert counts[-1].status == 'completed'
         assert counts[-1].completed == counts[-1].total
         assert [update.completed for update in counts] == sorted(update.completed for update in counts)
+
+
+def test_interrupted_cancellation_notifies_running_workers(tmp_path: Path) -> None:
+    """割り込み時に共有通知を設定し、検索と減算の次の処理単位を停止する。"""
+
+    sample_rate = 8000
+    audio = np.zeros((sample_rate, 2), dtype=np.float32)
+    reference_path = tmp_path / 'reference.wav'
+    sf.write(reference_path, audio, sample_rate, subtype='FLOAT')
+    received: list[Event] = []
+
+    def interrupt_index(*args: object, cancel_event: Event, **kwargs: object) -> None:
+        received.append(cancel_event)
+        raise KeyboardInterrupt
+
+    with patch('voisolate.canceller.ReferenceIndex', side_effect=interrupt_index):
+        with Canceller([reference_path]) as canceller, pytest.raises(KeyboardInterrupt):
+            canceller.cancel(audio, sample_rate)
+    assert len(received) == 1
+    assert received[0].is_set()
+    with AudioSource(audio, sample_rate) as source, pytest.raises(CancelledError):
+        ReferenceIndex.extract(source, 0, 1, cancel_event=received[0])
+    with pytest.raises(CancelledError):
+        _estimate_window(audio, audio, None, sample_rate, False, 64, 1, received[0])
 
 
 @pytest.mark.parametrize('width', [80, 120])
