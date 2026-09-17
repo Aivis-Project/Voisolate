@@ -121,6 +121,9 @@ Inputs whose expected output already exists are also skipped without running inf
 When one file fails during a batch, the remaining files are still processed and the summary at the end lists succeeded, skipped, and failed counts.  
 The exit code is 1 if any file failed. Running again skips the completed inputs and processes only the failed ones.
 
+When processing stops partway (an error, Ctrl+C, or the process being killed for running out of memory), the audio of the completed stages stays in a hidden folder `.<input name>.voisolate-<mode>.work/` next to the output.  
+Running the same command again reuses those completed stages as long as the input, references, and mode are unchanged, and processes only the remaining stages. The folder is removed automatically once the final outputs are saved.
+
 ### Tags written to FLAC
 
 Only the following four tags are written. Input paths and names, timestamps, and internal model settings are never recorded.

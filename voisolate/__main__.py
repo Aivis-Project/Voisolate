@@ -18,7 +18,7 @@ from rich.text import Text
 
 from voisolate import ProgressUpdate, SeparationMode, Separator, Stem, is_processed_audio, output_path_for
 from voisolate.progress import ProgressStage
-from voisolate.separator import PRODUCT_VERSION
+from voisolate.separator import PRODUCT_VERSION, work_directory_for
 
 
 app = typer.Typer(
@@ -343,6 +343,23 @@ def _expected_outputs(input_path: Path, mode: SeparationMode, stem: Stem, output
     return [output_path_for(input_path, mode, stem, output_dir)]
 
 
+def _print_resume_hint(input_path: Path, mode: SeparationMode, output_dir: Path | None) -> None:
+    """
+    完成した工程の音声が残っていれば、同じコマンドの再実行でそこから続けられることを案内する。
+
+    Args:
+        input_path (Path): 処理を終えられなかった入力
+        mode (SeparationMode): 今回の処理モード
+        output_dir (Path | None): 出力先フォルダ (入力の隣なら None)
+    """
+
+    work = work_directory_for(input_path, mode, output_dir)
+    if any(work.glob('*.wav')):
+        console.print(
+            f'Completed stages were kept in {work}; run the same command again to resume from them.', markup=False
+        )
+
+
 @app.command(help='Extract vocals from files or folders and save them as tagged 24-bit FLAC files next to the inputs.')
 def main(
     input_paths: Annotated[list[Path], typer.Option('--input', '-i', help='Audio file or folder to process. Repeatable. Folders are scanned one level deep; files already produced by Voisolate are skipped.', exists=True, readable=True)],
@@ -445,11 +462,14 @@ def main(
                     else:
                         failures.append((input_path, str(exception)))
                         progress.finish_file('failed')
+                        _print_resume_hint(input_path, mode, output_dir)
                 except Exception as exception:
                     failures.append((input_path, str(exception)))
                     progress.finish_file('failed')
+                    _print_resume_hint(input_path, mode, output_dir)
                 except KeyboardInterrupt:
                     progress.finish_file('cancelled')
+                    _print_resume_hint(input_path, mode, output_dir)
                     raise
     console.print(Rule('Processing finished', style='cyan'))
     console.print(f'Completed: {succeeded}, skipped: {skipped}, failed: {len(failures)}')

@@ -33,9 +33,11 @@ from voisolate import (
 from voisolate.__main__ import CLIProgress, app
 from voisolate.audio import Audio, AudioSource
 from voisolate.canceller import _estimate_window
+from voisolate.ensemble import combine_min_fft
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
 from voisolate.mixing import ReferenceMixing
+from voisolate.separator import work_directory_for
 from voisolate.spectral import SpectralTransform
 from voisolate.timeline import AlignmentAnchor, TimelineAlignment
 
@@ -302,9 +304,8 @@ def test_separator_decodes_m4a_again_when_building_instrumental(tmp_path: Path) 
     assert result.output_path is not None
     assert result.output_path == tmp_path / 'input.voisolate-separate.flac'
     assert result.output_path.exists()
-    assert (tmp_path / 'input.voisolate-separate-inst.flac').exists()
-    assert result.instrumental is not None
-    assert float(np.max(np.abs(result.instrumental))) == 0.0
+    instrumental, _ = sf.read(tmp_path / 'input.voisolate-separate-inst.flac', dtype='float32')
+    assert float(np.max(np.abs(instrumental))) == 0.0
 
 
 def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:
@@ -1030,3 +1031,123 @@ def test_reference_fade_keeps_cancelling_across_a_pause(has_pause: bool) -> None
     residual_energy = np.sum((target - estimate.audio).astype(np.float64) ** 2)
     input_energy = np.sum(target.astype(np.float64) ** 2)
     assert 10 * np.log10(residual_energy / input_energy) < -35
+
+
+@pytest.mark.parametrize('frames', [100, 2048, 3000, 44100 * 3 + 123])
+def test_streamed_min_fft_matches_audio_separator(tmp_path: Path, frames: int) -> None:
+    """区間ごとの合成が、audio-separator の min_fft と同じ長さ・同じ波形を返す。"""
+
+    import logging
+
+    from audio_separator.separator.ensembler import Ensembler
+
+    rng = np.random.default_rng(0)
+    first = np.asarray(rng.standard_normal((frames, 2)) * 0.3, dtype=np.float32)
+    second = np.asarray(rng.standard_normal((frames, 2)) * 0.3, dtype=np.float32)
+    sf.write(tmp_path / 'first.wav', first, 44100, subtype='FLOAT')
+    sf.write(tmp_path / 'second.wav', second, 44100, subtype='FLOAT')
+    expected = Ensembler(logging.getLogger('test'), 'min_fft').ensemble([first.T, second.T])
+    assert expected is not None
+    expected = expected.T
+    updates: list[ProgressUpdate] = []
+    rate = combine_min_fft(tmp_path / 'first.wav', tmp_path / 'second.wav', tmp_path / 'vocals.wav', on_progress_detail=updates.append)
+    combined, _ = sf.read(tmp_path / 'vocals.wav', dtype='float32')
+    assert rate == 44100
+    assert combined.shape == expected.shape
+    np.testing.assert_allclose(combined, expected, atol=1e-5)
+    assert updates[-1].status == 'completed' and updates[-1].completed == updates[-1].total
+
+
+def test_separator_resumes_from_completed_stages(tmp_path: Path) -> None:
+    """途中で失敗した実行の完成済み工程を、同じ条件の再実行だけが引き継ぐ。"""
+
+    input_path = tmp_path / 'recording.wav'
+    reference_path = tmp_path / 'reference.wav'
+    audio = np.linspace(-0.25, 0.25, 44100, dtype=np.float32)
+    sf.write(input_path, np.stack([audio, audio], axis=1), 44100, subtype='FLOAT')
+    sf.write(reference_path, audio, 44100, subtype='FLOAT')
+    calls: list[str] = []
+
+    def cancel_file(source: Path, target: Path) -> SimpleNamespace:
+        calls.append('subtract')
+        shutil.copyfile(source, target)
+        return SimpleNamespace(regions=[SimpleNamespace(status='applied')])
+
+    def make_model(mode: str, *args: object, **kwargs: object) -> SimpleNamespace:
+        def separate_file(source: Path, target: Path) -> None:
+            calls.append(mode)
+            if mode == 'denoise' and 'denoise' not in calls[:-1]:
+                raise RuntimeError('simulated crash')
+            shutil.copyfile(source, target)
+
+        def ignore(*args: object) -> None:
+            return None
+
+        return SimpleNamespace(separate_file=separate_file, restore_device=ignore, release=ignore, move_to=ignore)
+
+    with (
+        patch('voisolate.separator.Canceller') as canceller,
+        patch('voisolate.separator.RoformerSeparator', side_effect=make_model),
+    ):
+        canceller.return_value.cancel_file.side_effect = cancel_file
+        with Separator(mode='ensemble', references=[reference_path]) as separator:
+            with pytest.raises(RuntimeError, match='simulated crash'):
+                separator.separate_file(input_path, stem='both')
+        work = work_directory_for(input_path, 'ensemble')
+        assert (work / 'subtracted.wav').exists() and (work / 'separate.wav').exists()
+        assert (work / 'denoise.wav').exists() is False
+        updates: list[ProgressUpdate] = []
+        with Separator(mode='ensemble', references=[reference_path], on_progress_detail=updates.append) as separator:
+            result = separator.separate_file(input_path, stem='both')
+    assert calls == ['subtract', 'separate', 'denoise', 'denoise']
+    assert result.reference_applied is True
+    assert result.output_path is not None and result.output_path.exists()
+    assert (tmp_path / 'recording.voisolate-ensemble-inst.flac').exists()
+    assert read_voisolate_tags(result.output_path)['VOISOLATE_REFERENCE'] == 'applied'
+    assert work.exists() is False
+    reused = [update.detail for update in updates if update.detail.startswith('Reused')]
+    assert reused == ['Reused subtracted.wav', 'Reused separate.wav']
+
+    # 参照が変わると条件が一致しないため、残っていた工程の音声は使わずに作り直す
+    calls.clear()
+    with (
+        patch('voisolate.separator.Canceller') as canceller,
+        patch('voisolate.separator.RoformerSeparator', side_effect=make_model),
+    ):
+        canceller.return_value.cancel_file.side_effect = cancel_file
+        with Separator(mode='ensemble', references=[reference_path]) as separator:
+            with pytest.raises(RuntimeError, match='simulated crash'):
+                separator.separate_file(input_path, stem='vocals', overwrite=True)
+        sf.write(reference_path, audio * 0.5, 44100, subtype='FLOAT')
+        calls.clear()
+        with Separator(mode='ensemble', references=[reference_path]) as separator:
+            with pytest.raises(RuntimeError, match='simulated crash'):
+                separator.separate_file(input_path, stem='vocals', overwrite=True)
+    assert calls == ['subtract', 'separate', 'denoise']
+
+
+def test_instrumental_is_original_minus_vocals(tmp_path: Path) -> None:
+    """インストは元音声から声を引いた差分で、リサンプルを挟んでも符号と配置が保たれる。"""
+
+    source = tmp_path / 'input.wav'
+    rng = np.random.default_rng(0)
+    audio = np.asarray(rng.standard_normal((48000 * 3 + 17, 2)) * 0.25, dtype=np.float32)
+    sf.write(source, audio, 48000, subtype='FLOAT')
+
+    def quarter(input_path: Path, output_path: Path) -> None:
+        import soxr
+
+        decoded, rate = sf.read(input_path, dtype='float32', always_2d=True)
+        sf.write(output_path, soxr.resample(decoded, rate, 44100) * np.float32(0.25), 44100, subtype='FLOAT')
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = quarter
+        with Separator(mode='separate') as separator:
+            separator.separate_file(source, stem='both')
+    vocals, _ = sf.read(tmp_path / 'input.voisolate-separate.flac', dtype='float32')
+    instrumental, _ = sf.read(tmp_path / 'input.voisolate-separate-inst.flac', dtype='float32')
+    import soxr
+
+    resampled = soxr.resample(audio, 48000, 44100)
+    assert instrumental.shape == vocals.shape == resampled.shape
+    np.testing.assert_allclose(instrumental, resampled - vocals, atol=2e-7)

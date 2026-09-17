@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import gc
+import json
+import shutil
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -17,6 +20,7 @@ import soundfile as sf
 
 from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.canceller import CancellationResult, Canceller
+from voisolate.ensemble import combine_min_fft
 from voisolate.progress import DetailedProgressCallback, ProgressStage, ProgressUpdate, report_progress
 from voisolate.roformer import ROFORMER_MODE_CONFIGS, RoformerMode, RoformerSeparator
 
@@ -117,6 +121,28 @@ def output_path_for(
     return directory / f'{source.stem}.voisolate-{selected_mode.value}{suffix}.flac'
 
 
+def work_directory_for(
+    input_path: str | Path, mode: SeparationMode | str, output_dir: str | Path | None = None
+) -> Path:
+    """
+    入力ごとに各工程の音声を置く作業フォルダを返す。
+
+    処理が途中で止まっても完成した工程の音声はここに残り、同じ条件の再実行でそのまま使われます。
+    最終出力の保存が終わると、このフォルダは削除されます。
+
+    Args:
+        input_path (str | Path): 処理対象の音声ファイル
+        mode (SeparationMode | str): 声の抽出に使う処理方式
+        output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+
+    Returns:
+        Path: 出力先フォルダ内の隠しフォルダ
+    """
+
+    output_path = output_path_for(input_path, mode, Stem.Vocals, output_dir)
+    return output_path.parent / f'.{Path(input_path).stem}.voisolate-{SeparationMode(mode).value}.work'
+
+
 def read_voisolate_tags(path: str | Path) -> dict[str, str]:
     """
     FLAC の Voisolate 専用タグを読み取る。
@@ -160,8 +186,7 @@ def is_processed_audio(path: str | Path) -> bool:
 
 def _write_flac(
     path: Path,
-    audio: Audio,
-    sample_rate: int,
+    source: AudioSource,
     mode: SeparationMode,
     stem: str,
     reference: str,
@@ -171,10 +196,11 @@ def _write_flac(
     """
     波形をピーク処理し、完成した 24-bit FLAC とタグを保存先へ配置する。
 
+    音声全体を読み込まず、ピークの確認と書き込みの2回に分けて区間ごとに読みます。
+
     Args:
         path (Path): 完成音声の保存先
-        audio (Audio): 保存する float32 波形
-        sample_rate (int): 波形のサンプルレート
+        source (AudioSource): 保存する float32 波形 (ファイルまたは配列)
         mode (SeparationMode): 専用タグに記録する処理モード
         stem (str): 専用タグに記録する音声の種類
         reference (str): 参照減算を適用した場合は applied、それ以外は none
@@ -184,23 +210,31 @@ def _write_flac(
         float: 保存時の音量調整を適用した波形のピーク
     """
 
-    array = np.asarray(audio, dtype=np.float32)
-    peak = float(np.max(np.abs(array))) if array.size else 0.0
-    scale = 1.0 / peak if peak > 1.0 else 1.0
-    stored = np.asarray(array * np.float32(scale), dtype=np.float32)
+    frames = source.frames
+    block = source.sample_rate * 5
+    peak = 0.0
+    for first in range(0, frames, block):
+        chunk = source.read(first, min(frames, first + block))
+        peak = max(peak, float(np.max(np.abs(chunk))) if chunk.size else 0.0)
+    scale = np.float32(1.0 / peak if peak > 1.0 else 1.0)
+    stored_peak = 0.0
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix='.voisolate-', dir=path.parent) as temporary:
         temporary_path = Path(temporary) / path.name
-        report_progress(on_progress_detail, ProgressUpdate('save', 0, len(stored), 'samples', 'Write FLAC', path.name))
+        report_progress(on_progress_detail, ProgressUpdate('save', 0, frames, 'samples', 'Write FLAC', path.name))
         # 量子化と音量調整は全体で共通とし、書き込みだけを分けて実際の保存量を通知する
         with sf.SoundFile(
-            temporary_path, 'w', samplerate=sample_rate, channels=stored.shape[1], format='FLAC', subtype='PCM_24'
+            temporary_path, 'w', samplerate=source.sample_rate, channels=source.channels, format='FLAC', subtype='PCM_24'
         ) as output:
-            for first in range(0, len(stored), sample_rate * 5):
-                stop = min(len(stored), first + sample_rate * 5)
-                output.write(stored[first:stop])
+            for first in range(0, frames, block):
+                stop = min(frames, first + block)
+                chunk = source.read(first, stop)
+                if scale != 1.0:
+                    chunk = np.asarray(chunk * scale, dtype=np.float32)
+                stored_peak = max(stored_peak, float(np.max(np.abs(chunk))) if chunk.size else 0.0)
+                output.write(chunk)
                 report_progress(
-                    on_progress_detail, ProgressUpdate('save', stop, len(stored), 'samples', 'Write FLAC', path.name)
+                    on_progress_detail, ProgressUpdate('save', stop, frames, 'samples', 'Write FLAC', path.name)
                 )
         from mutagen.flac import FLAC
 
@@ -213,9 +247,9 @@ def _write_flac(
         AudioOutput.publish(temporary_path, path, overwrite=True)
     report_progress(
         on_progress_detail,
-        ProgressUpdate('save', len(stored), len(stored), 'samples', 'Write FLAC', str(path), 'completed'),
+        ProgressUpdate('save', frames, frames, 'samples', 'Write FLAC', str(path), 'completed'),
     )
-    return float(np.max(np.abs(stored))) if stored.size else 0.0
+    return stored_peak
 
 
 class Separator:
@@ -248,6 +282,7 @@ class Separator:
             for path in (reference.paths if isinstance(reference, ReferenceTracks) else (reference,))
         )
         self._on_progress_detail = on_progress_detail
+        self._is_aggressive = is_aggressive
         self._canceller = Canceller(references, is_aggressive=is_aggressive, on_progress_detail=on_progress_detail) if references else None
         self._models: dict[RoformerMode, RoformerSeparator] = {}
         self._temporary: TemporaryDirectory[str] | None = None
@@ -307,13 +342,25 @@ class Separator:
             source = Path(temporary) / 'input.wav'
             target = Path(temporary) / 'output.flac'
             sf.write(source, array, sample_rate, subtype='FLOAT')
-            return self.separate_file(
+            # 量子化前の float32 波形を返すため、作業フォルダの WAV を読んでから片付ける
+            result, work = self._separate_to_files(
                 source,
                 target,
                 overwrite=True,
                 should_match_input_format=should_match_input_format,
                 stem=stem,
+                output_dir=None,
+                keep_intermediate=False,
             )
+            if self.mode is SeparationMode.Subtract:
+                result.audio, _ = _read_audio(work / 'subtracted.wav')
+            else:
+                result.vocals, _ = _read_audio(work / 'vocals.wav')
+                result.audio = result.vocals
+                if Stem(stem) is not Stem.Vocals:
+                    result.instrumental, _ = _read_audio(work / 'instrumental.wav')
+            shutil.rmtree(work, ignore_errors=True)
+            return result
 
     def separate_file(
         self,
@@ -339,7 +386,49 @@ class Separator:
             keep_intermediate (bool): 各工程の音声も保存するか
 
         Returns:
-            SeparationResult: 保存先と処理した波形を含む処理結果
+            SeparationResult: 保存先と処理情報 (波形は含まない。float32 の波形が必要なら separate() を使う)
+        """
+
+        result, work = self._separate_to_files(
+            input_path,
+            output_path,
+            overwrite=overwrite,
+            should_match_input_format=should_match_input_format,
+            stem=stem,
+            output_dir=output_dir,
+            keep_intermediate=keep_intermediate,
+        )
+        shutil.rmtree(work, ignore_errors=True)
+        return result
+
+    def _separate_to_files(
+        self,
+        input_path: str | Path,
+        output_path: str | Path | None,
+        *,
+        overwrite: bool,
+        should_match_input_format: bool,
+        stem: Stem | str,
+        output_dir: str | Path | None,
+        keep_intermediate: bool,
+    ) -> tuple[SeparationResult, Path]:
+        """
+        各工程の音声を作業フォルダの float32 WAV として進め、完成した FLAC を配置する。
+
+        作業フォルダに同じ条件で完成した工程の音声が残っていれば、その工程を再実行せずに使います。
+        処理が途中で失敗しても作業フォルダは残し、呼び出し元が結果を読み終えてから削除します。
+
+        Args:
+            input_path (str | Path): 処理対象の音声ファイル
+            output_path (str | Path | None): 明示する FLAC の保存先 (命名規則から決める場合は None)
+            overwrite (bool): 既存の出力を作り直すか
+            should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
+            stem (Stem | str): 保存する音声の種類
+            output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+            keep_intermediate (bool): 各工程の音声も保存するか
+
+        Returns:
+            tuple[SeparationResult, Path]: 波形を含まない処理結果と、工程の WAV が残る作業フォルダ
         """
 
         if self._is_closed:
@@ -381,189 +470,235 @@ class Separator:
                 status='completed',
             ),
         )
+        # 作業フォルダは出力先の隣に置き、入力・参照・強力モードが同じ実行だけが工程の音声を引き継ぐ
+        work = output_path.parent / work_directory_for(input_path, self.mode).name
+        manifest_path = work / 'stages.json'
+        conditions = self._stage_conditions(input_path)
+        manifest = _read_manifest(manifest_path)
+        if manifest is not None and any(manifest.get(key) != value for key, value in conditions.items()):
+            shutil.rmtree(work, ignore_errors=True)
+            manifest = None
+        work.mkdir(parents=True, exist_ok=True)
         cancellation: CancellationResult | None = None
         reference_applied = False
-        output_audio: Audio
         output_rate: int
-        instrumental: Audio | None = None
-        with TemporaryDirectory(prefix='.voisolate-', dir=output_path.parent) as temporary:
-            work = Path(temporary)
-            model_input = input_path
-            if self._canceller is not None:
+        model_input = input_path
+        if self._canceller is not None:
+            model_input = work / 'subtracted.wav'
+            if manifest is not None and 'reference_applied' in manifest and model_input.exists():
+                reference_applied = bool(manifest['reference_applied'])
+                self._reuse_stage('subtract', model_input)
+            else:
                 self._progress('subtract', input_path.name)
-                model_input = work / 'subtracted.wav'
+                # 条件の記録前に止まった実行の WAV は信用せず、作り直す
+                model_input.unlink(missing_ok=True)
                 cancellation = self._canceller.cancel_file(input_path, model_input)
                 reference_applied = any(region.status == 'applied' for region in cancellation.regions)
-            if self.mode is SeparationMode.Subtract:
-                if not reference_applied:
-                    raise ValueError('No reference matched; input was skipped.')
-                output_audio, output_rate = _read_audio(
-                    model_input, on_progress_detail=self._on_progress_detail, stage='save'
-                )
-                report_progress(self._on_progress_detail, ProgressUpdate('save', 0, 1, 'files'))
-                _write_flac(
+                _write_manifest(manifest_path, {**conditions, 'reference_applied': reference_applied})
+        elif manifest is None:
+            _write_manifest(manifest_path, conditions)
+        if self.mode is SeparationMode.Subtract:
+            if not reference_applied:
+                raise ValueError('No reference matched; input was skipped.')
+            report_progress(self._on_progress_detail, ProgressUpdate('save', 0, 1, 'files'))
+            with AudioSource(model_input) as subtracted:
+                output_rate = subtracted.sample_rate
+                output_frames, output_channels = subtracted.frames, subtracted.channels
+                output_peak = _write_flac(
                     output_path,
-                    output_audio,
-                    output_rate,
+                    subtracted,
                     self.mode,
                     'subtracted',
                     'applied',
                     on_progress_detail=self._on_progress_detail,
                 )
-                report_progress(self._on_progress_detail, ProgressUpdate('save', 1, 1, 'files', status='completed'))
-                self._progress('save', str(output_path))
-            else:
-                output_audio, output_rate, stages = self._run_models(model_input, work, input_path.name)
-                if should_match_input_format:
-                    output_audio = _match_input_format(
-                        output_audio, output_rate, input_rate, input_frames, input_channels
-                    )
-                    output_rate = input_rate
-                reference_value = 'applied' if reference_applied else 'none'
-                vocals = output_audio
-                report_progress(self._on_progress_detail, ProgressUpdate('save', detail='Prepare output audio'))
-                instrumental = _instrumental(
-                    input_path, vocals, output_rate, on_progress_detail=self._on_progress_detail
+            report_progress(self._on_progress_detail, ProgressUpdate('save', 1, 1, 'files', status='completed'))
+            self._progress('save', str(output_path))
+        else:
+            vocals_path, output_rate, stages = self._run_models(model_input, work, input_path.name)
+            report_progress(self._on_progress_detail, ProgressUpdate('save', detail='Prepare output audio'))
+            if should_match_input_format:
+                matched_path = work / 'vocals-matched.wav'
+                _resample_to_wav(
+                    vocals_path, matched_path, input_rate, input_channels, input_frames, on_progress_detail=None
                 )
-                intermediate_stages: list[tuple[int, str, Path]] = []
-                outputs: list[tuple[Path, Audio, SeparationMode, str]] = []
-                if keep_intermediate:
-                    # 工程番号は参照の有無にかかわらず固定し、ファイル名の昇順が常に同じ工程順になるようにする
-                    # 中間音声のタグにはその工程のモード名を書き、再入力時にどの処理の結果か分かるようにする
-                    if reference_applied:
-                        intermediate_stages.append((1, 'subtract', model_input))
-                    for stage_number, stage_name in ((2, 'separate'), (3, 'denoise')):
-                        if stage_name in stages:
-                            intermediate_stages.append((stage_number, stage_name, stages[stage_name]))
-                if selected_stem in (Stem.Vocals, Stem.Both):
-                    outputs.append((output_path, vocals, self.mode, 'vocals'))
-                if selected_stem in (Stem.Inst, Stem.Both):
-                    inst_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir)
-                    outputs.append((inst_path, instrumental, self.mode, 'inst'))
-                # 完成したファイルだけを数え、中間音声と両ステムの保存先も同じ通知から表示する
-                total_outputs = len(intermediate_stages) + len(outputs)
-                completed_outputs = 0
-                report_progress(self._on_progress_detail, ProgressUpdate('save', 0, total_outputs, 'files'))
-                for stage_number, stage_name, stage_path in intermediate_stages:
-                    stage_audio, stage_rate = _read_audio(
-                        stage_path, on_progress_detail=self._on_progress_detail, stage='save'
-                    )
-                    intermediate_path = output_path.with_name(
-                        f'{input_path.stem}.voisolate-{self.mode.value}.{stage_number}-{stage_name}.flac'
-                    )
+                vocals_path = matched_path
+                output_rate = input_rate
+            reference_value = 'applied' if reference_applied else 'none'
+            instrumental_path = work / 'instrumental.wav'
+            if selected_stem is not Stem.Vocals:
+                _write_instrumental_wav(
+                    input_path, vocals_path, output_rate, instrumental_path, on_progress_detail=self._on_progress_detail
+                )
+            intermediate_stages: list[tuple[int, str, Path]] = []
+            outputs: list[tuple[Path, Path, str]] = []
+            if keep_intermediate:
+                # 工程番号は参照の有無にかかわらず固定し、ファイル名の昇順が常に同じ工程順になるようにする
+                # 中間音声のタグにはその工程のモード名を書き、再入力時にどの処理の結果か分かるようにする
+                if reference_applied:
+                    intermediate_stages.append((1, 'subtract', model_input))
+                for stage_number, stage_name in ((2, 'separate'), (3, 'denoise')):
+                    if stage_name in stages:
+                        intermediate_stages.append((stage_number, stage_name, stages[stage_name]))
+            if selected_stem in (Stem.Vocals, Stem.Both):
+                outputs.append((output_path, vocals_path, 'vocals'))
+            if selected_stem in (Stem.Inst, Stem.Both):
+                inst_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir)
+                outputs.append((inst_path, instrumental_path, 'inst'))
+            # 完成したファイルだけを数え、中間音声と両ステムの保存先も同じ通知から表示する
+            total_outputs = len(intermediate_stages) + len(outputs)
+            completed_outputs = 0
+            report_progress(self._on_progress_detail, ProgressUpdate('save', 0, total_outputs, 'files'))
+            for stage_number, stage_name, stage_path in intermediate_stages:
+                intermediate_path = output_path.with_name(
+                    f'{input_path.stem}.voisolate-{self.mode.value}.{stage_number}-{stage_name}.flac'
+                )
+                with AudioSource(stage_path) as stage_audio:
                     _write_flac(
                         intermediate_path,
                         stage_audio,
-                        stage_rate,
                         SeparationMode(stage_name),
                         'vocals',
                         reference_value,
                         on_progress_detail=self._on_progress_detail,
                     )
-                    del stage_audio
-                    completed_outputs += 1
-                    report_progress(
-                        self._on_progress_detail,
-                        ProgressUpdate('save', completed_outputs, total_outputs, 'files'),
-                    )
-                for path, audio, stage_mode, output_stem in outputs:
-                    if output_stem == 'inst':
-                        self._validate_output(path, protected, effective_overwrite)
-                    _write_flac(
+                completed_outputs += 1
+                report_progress(
+                    self._on_progress_detail,
+                    ProgressUpdate('save', completed_outputs, total_outputs, 'files'),
+                )
+            output_peak = 0.0
+            with AudioSource(vocals_path) as vocals:
+                output_frames, output_channels = vocals.frames, vocals.channels
+            for path, audio_path, output_stem in outputs:
+                if output_stem == 'inst':
+                    self._validate_output(path, protected, effective_overwrite)
+                with AudioSource(audio_path) as audio:
+                    peak = _write_flac(
                         path,
                         audio,
-                        output_rate,
-                        stage_mode,
+                        self.mode,
                         output_stem,
                         reference_value,
                         on_progress_detail=self._on_progress_detail,
                     )
-                    completed_outputs += 1
-                    report_progress(
-                        self._on_progress_detail,
-                        ProgressUpdate('save', completed_outputs, total_outputs, 'files'),
-                    )
+                if output_stem == 'vocals':
+                    output_peak = peak
+                completed_outputs += 1
                 report_progress(
                     self._on_progress_detail,
-                    ProgressUpdate('save', total_outputs, total_outputs, 'files', status='completed'),
+                    ProgressUpdate('save', completed_outputs, total_outputs, 'files'),
                 )
-                if selected_stem is Stem.Inst:
-                    output_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir).resolve()
-                self._progress('save', str(output_path))
-        return SeparationResult(
+            report_progress(
+                self._on_progress_detail,
+                ProgressUpdate('save', total_outputs, total_outputs, 'files', status='completed'),
+            )
+            if selected_stem is Stem.Inst:
+                output_path = output_path_for(input_path, self.mode, Stem.Inst, output_dir).resolve()
+            self._progress('save', str(output_path))
+        result = SeparationResult(
             mode=self.mode,
             model_names=self.get_model_names(self.mode),
             input_sample_rate=input_rate,
             input_channels=input_channels,
             sample_rate=output_rate,
-            frames=len(output_audio),
-            channels=output_audio.shape[1],
-            output_peak=float(np.max(np.abs(output_audio))) if output_audio.size else 0.0,
+            frames=output_frames,
+            channels=output_channels,
+            output_peak=output_peak,
             elapsed_seconds=time.perf_counter() - started_at,
             cancellation=cancellation,
             output_path=output_path,
-            audio=output_audio,
-            vocals=output_audio if self.mode is not SeparationMode.Subtract else None,
-            instrumental=instrumental,
             reference_applied=reference_applied,
         )
+        return result, work
 
-    def _run_models(self, source: Path, work: Path, filename: str) -> tuple[Audio, int, dict[str, Path]]:
+    def _stage_conditions(self, input_path: Path) -> dict[str, Any]:
         """
-        モデル出力を読み込み、アンサンブルでは audio-separator の合成器を使う。
+        作業フォルダの工程音声を引き継いでよい条件 (入力・参照・強力モード・製品版) をまとめる。
+
+        Args:
+            input_path (Path): 処理対象の音声ファイル
+
+        Returns:
+            dict[str, Any]: JSON へ保存できる条件
+        """
+
+        return {
+            'version': PRODUCT_VERSION,
+            'input': _file_signature(input_path),
+            'references': [_file_signature(path) for path in self._reference_paths],
+            'is_aggressive': self._is_aggressive,
+        }
+
+    def _reuse_stage(self, stage: ProgressStage, path: Path) -> None:
+        """
+        前回の実行で完成した工程の音声をそのまま使うことを通知する。
+
+        Args:
+            stage (ProgressStage): 再実行しない工程
+            path (Path): 完成している工程の音声
+        """
+
+        if stage == 'subtract':
+            for skipped in ('search', 'align'):
+                report_progress(self._on_progress_detail, ProgressUpdate(skipped, status='skipped'))
+        report_progress(
+            self._on_progress_detail, ProgressUpdate(stage, detail=f'Reused {path.name}', status='completed')
+        )
+
+    def _run_models(self, source: Path, work: Path, filename: str) -> tuple[Path, int, dict[str, Path]]:
+        """
+        モデル出力を作業フォルダの WAV として用意し、アンサンブルでは2つの出力を合成する。
 
         Args:
             source (Path): モデルへ渡す入力音声
-            work (Path): 今回のモデル出力を置く一時フォルダ
+            work (Path): 今回のモデル出力を置く作業フォルダ
             filename (str): 工程通知で表示する元の入力名
 
         Returns:
-            tuple[Audio, int, dict[str, Path]]: 抽出した声、サンプルレート、モデルごとの一時 WAV
+            tuple[Path, int, dict[str, Path]]: 抽出した声の WAV、サンプルレート、モデルごとの WAV
         """
 
-        # 単一モデルのモードは、出力波形を読み終えた時点で工程を完了する
+        vocals_path = work / 'vocals.wav'
         if self.mode is SeparationMode.Separate:
-            self._progress('Big Beta 7', filename)
             target = work / 'separate.wav'
-            self._separate_model('separate', source, target)
-            audio, rate = _read_audio(target, on_progress_detail=self._on_progress_detail, stage='separate')
-            report_progress(self._on_progress_detail, ProgressUpdate('separate', status='completed'))
-            return audio, rate, {'separate': target}
+            self._run_model_stage('separate', 'Big Beta 7', source, target, filename)
+            return target, sf.info(target).samplerate, {'separate': target}
         if self.mode is SeparationMode.Denoise:
-            self._progress('Bleed Suppressor', filename)
             target = work / 'denoise.wav'
-            self._separate_model('denoise', source, target)
-            audio, rate = _read_audio(target, on_progress_detail=self._on_progress_detail, stage='denoise')
-            report_progress(self._on_progress_detail, ProgressUpdate('denoise', status='completed'))
-            return audio, rate, {'denoise': target}
+            self._run_model_stage('denoise', 'Bleed Suppressor', source, target, filename)
+            return target, sf.info(target).samplerate, {'denoise': target}
         # アンサンブルは同じ入力を両モデルへ渡し、それぞれの推論完了を通知する
-        self._progress('Big Beta 7', filename)
         first = work / 'separate.wav'
-        self._separate_model('separate', source, first)
-        report_progress(self._on_progress_detail, ProgressUpdate('separate', status='completed'))
-        self._progress('Bleed Suppressor', filename)
+        self._run_model_stage('separate', 'Big Beta 7', source, first, filename)
         second = work / 'denoise.wav'
-        self._separate_model('denoise', source, second)
-        report_progress(self._on_progress_detail, ProgressUpdate('denoise', status='completed'))
+        self._run_model_stage('denoise', 'Bleed Suppressor', source, second, filename)
         self._progress('ensemble', filename)
-        report_progress(self._on_progress_detail, ProgressUpdate('ensemble', detail='Read model outputs'))
-        from audio_separator.separator.ensembler import Ensembler
+        if vocals_path.exists():
+            self._reuse_stage('ensemble', vocals_path)
+            rate = sf.info(vocals_path).samplerate
+        else:
+            rate = combine_min_fft(first, second, vocals_path, on_progress_detail=self._on_progress_detail)
+        return vocals_path, rate, {'separate': first, 'denoise': second}
 
-        # 合成器への入力は両方とも float32 とし、合成処理が返ってから完了を通知する
-        first_audio, rate = _read_audio(first, on_progress_detail=self._on_progress_detail, stage='ensemble')
-        second_audio, second_rate = _read_audio(second, on_progress_detail=self._on_progress_detail, stage='ensemble')
-        if rate != second_rate:
-            raise RuntimeError('Model outputs have different sample rates.')
-        import logging
+    def _run_model_stage(self, mode: RoformerMode, label: str, source: Path, target: Path, filename: str) -> None:
+        """
+        モデル出力がまだなければ推論し、完成済みならその WAV を使う。
 
-        report_progress(self._on_progress_detail, ProgressUpdate('ensemble', detail='Combine vocal spectra'))
-        ensembled = Ensembler(logging.getLogger('voisolate.ensemble'), 'min_fft').ensemble(
-            [first_audio.T, second_audio.T]
-        )
-        if ensembled is None:
-            raise RuntimeError('Ensemble produced no output.')
-        report_progress(self._on_progress_detail, ProgressUpdate('ensemble', status='completed'))
-        return np.asarray(ensembled.T, dtype=np.float32), rate, {'separate': first, 'denoise': second}
+        Args:
+            mode (RoformerMode): 今回使うモデルのモード
+            label (str): 従来の工程通知に渡すモデル名
+            source (Path): モデルへ渡す入力音声
+            target (Path): 抽出した音声の保存先
+            filename (str): 工程通知で表示する元の入力名
+        """
+
+        if target.exists():
+            self._reuse_stage(mode, target)
+            return
+        self._progress(label, filename)
+        self._separate_model(mode, source, target)
+        report_progress(self._on_progress_detail, ProgressUpdate(mode, status='completed'))
 
     def _get_model(self, mode: RoformerMode) -> RoformerSeparator:
         if self._temporary is None:
@@ -675,50 +810,140 @@ def _read_audio(
         return audio, source.sample_rate
 
 
-def _resample_and_channels(audio: Audio, source_rate: int, target_rate: int, channels: int, frames: int) -> Audio:
-    import soxr
-
-    converted = np.asarray(soxr.resample(audio, source_rate, target_rate), dtype=np.float32)
-    if converted.shape[1] == 1 and channels == 2:
-        converted = np.repeat(converted, 2, axis=1)
-    elif converted.shape[1] > channels:
-        converted = converted[:, :channels]
-    elif converted.shape[1] < channels:
-        converted = np.pad(converted, ((0, 0), (0, channels - converted.shape[1])))
-    if len(converted) < frames:
-        converted = np.pad(converted, ((0, frames - len(converted)), (0, 0)))
-    return converted[:frames]
-
-
-def _match_input_format(audio: Audio, source_rate: int, target_rate: int, frames: int, channels: int) -> Audio:
-    return _resample_and_channels(audio, source_rate, target_rate, channels, frames)
-
-
-def _instrumental(
-    input_path: Path,
-    vocals: Audio,
+def _resample_to_wav(
+    source_path: Path,
+    target_path: Path,
     sample_rate: int,
+    channels: int,
+    frames: int,
     *,
     on_progress_detail: DetailedProgressCallback | None = None,
-) -> Audio:
+    stage: ProgressStage = 'save',
+    subtract_path: Path | None = None,
+) -> None:
     """
-    元音声から抽出した声を差し引き、インストの波形を返す。
+    音声を区間ごとにリサンプルとチャンネル調整し、指定の長さへそろえた float32 WAV を保存する。
+
+    Args:
+        source_path (Path): 変換する音声
+        target_path (Path): 保存先 (完成後にだけ配置する)
+        sample_rate (int): 出力のサンプルレート
+        channels (int): 出力のチャンネル数
+        frames (int): 出力のサンプル数 (足りない分は無音で埋め、余る分は切り詰める)
+        on_progress_detail (DetailedProgressCallback | None): 読み出し済みサンプル数の通知先
+        stage (ProgressStage): この処理を含む工程
+        subtract_path (Path | None): 出力と同じ形式の波形を、変換後の各区間から差し引く場合に指定する
+    """
+
+    import soxr
+
+    temporary_path = target_path.with_name(f'{target_path.name}.part')
+    with (
+        AudioSource(source_path) as source,
+        AudioSource(subtract_path) if subtract_path is not None else nullcontext(None) as subtrahend,
+        sf.SoundFile(
+            temporary_path, mode='w', samplerate=sample_rate, channels=channels, format='WAV', subtype='FLOAT'
+        ) as target,
+    ):
+        resampler = (
+            soxr.ResampleStream(source.sample_rate, sample_rate, source.channels, dtype='float32')
+            if source.sample_rate != sample_rate
+            else None
+        )
+        block = source.sample_rate * 5
+        written = 0
+        report_progress(
+            on_progress_detail, ProgressUpdate(stage, 0, source.frames, 'samples', 'Read audio', source_path.name)
+        )
+        for first in range(0, source.frames, block):
+            stop = min(source.frames, first + block)
+            chunk = source.read(first, stop)
+            if resampler is not None:
+                chunk = np.asarray(resampler.resample_chunk(chunk, last=stop >= source.frames), dtype=np.float32)
+            chunk = _adjust_channels(chunk, channels)
+            chunk = chunk[: max(0, frames - written)]
+            if subtrahend is not None and len(chunk) > 0:
+                chunk = np.asarray(chunk - subtrahend.read(written, written + len(chunk)), dtype=np.float32)
+            if len(chunk) > 0:
+                target.write(chunk)
+                written += len(chunk)
+            report_progress(
+                on_progress_detail, ProgressUpdate(stage, stop, source.frames, 'samples', 'Read audio', source_path.name)
+            )
+        # リサンプルで端数が減った分は、配列版と同じく末尾を無音で埋める
+        while written < frames:
+            stop = min(frames, written + block)
+            chunk = np.zeros((stop - written, channels), dtype=np.float32)
+            if subtrahend is not None:
+                chunk -= subtrahend.read(written, stop)
+            target.write(chunk)
+            written = stop
+        report_progress(
+            on_progress_detail,
+            ProgressUpdate(stage, source.frames, source.frames, 'samples', 'Read audio', source_path.name, 'completed'),
+        )
+    temporary_path.replace(target_path)
+
+
+def _adjust_channels(audio: Audio, channels: int) -> Audio:
+    if audio.shape[1] == 1 and channels == 2:
+        return np.repeat(audio, 2, axis=1)
+    if audio.shape[1] > channels:
+        return audio[:, :channels]
+    if audio.shape[1] < channels:
+        return np.pad(audio, ((0, 0), (0, channels - audio.shape[1])))
+    return audio
+
+
+def _write_instrumental_wav(
+    input_path: Path,
+    vocals_path: Path,
+    sample_rate: int,
+    target_path: Path,
+    *,
+    on_progress_detail: DetailedProgressCallback | None = None,
+) -> None:
+    """
+    元音声から抽出した声を区間ごとに差し引き、インストの float32 WAV を保存する。
 
     Args:
         input_path (Path): 参照減算前の元音声
-        vocals (Audio): 抽出した声の float32 波形
+        vocals_path (Path): 抽出した声の float32 WAV
         sample_rate (int): 声の波形のサンプルレート
+        target_path (Path): インストの保存先
         on_progress_detail (DetailedProgressCallback | None): 元音声の読み出し進捗の通知先
-
-    Returns:
-        Audio: 声とサンプル配置をそろえた float32 のインスト波形
     """
 
-    original, original_rate = _read_audio(input_path, on_progress_detail=on_progress_detail, stage='save')
     # 保存時の音量調整より前に、同じサンプル配置と音量スケールで差分を求める
-    if original_rate != sample_rate or original.shape != vocals.shape:
-        original = _resample_and_channels(original, original_rate, sample_rate, vocals.shape[1], vocals.shape[0])
-    return np.asarray(original - vocals, dtype=np.float32)
+    vocals_info = sf.info(vocals_path)
+    _resample_to_wav(
+        input_path,
+        target_path,
+        sample_rate,
+        vocals_info.channels,
+        vocals_info.frames,
+        on_progress_detail=on_progress_detail,
+        subtract_path=vocals_path,
+    )
+
+
+def _file_signature(path: Path) -> list[Any]:
+    status = path.stat()
+    return [str(path), status.st_size, status.st_mtime_ns]
+
+
+def _read_manifest(path: Path) -> dict[str, Any] | None:
+    try:
+        loaded = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def _write_manifest(path: Path, manifest: dict[str, Any]) -> None:
+    temporary_path = path.with_name(f'{path.name}.part')
+    temporary_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary_path.replace(path)
 
 
 def separate(
@@ -778,7 +1003,7 @@ def separate_file(
         output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
 
     Returns:
-        SeparationResult: 保存先と処理した波形を含む処理結果
+        SeparationResult: 保存先と処理情報 (波形は含まない)
     """
 
     with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
