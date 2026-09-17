@@ -323,7 +323,23 @@ class RoformerSeparator:
             log_level=logging.WARNING,
         )
         report_progress(on_progress_detail, ProgressUpdate(mode, detail='Load model'))
-        separator.load_model(model_filename=self._config.model_name)
+        # audio-separator はモデルの読み込みに失敗すると理由をログに書いて sys.exit(1) するので、
+        ## ログを捕まえて理由を持った例外に変え、GPU メモリ不足の退避と再試行や利用側の後始末ができるようにする
+        captured: list[str] = []
+
+        class _CaptureErrors(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured.append(record.getMessage())
+
+        capture = _CaptureErrors(level=logging.ERROR)
+        logging.getLogger('audio_separator').addHandler(capture)
+        try:
+            separator.load_model(model_filename=self._config.model_name)
+        except SystemExit as exception:
+            reason = ' '.join(captured) or 'audio-separator exited while loading the model.'
+            raise RuntimeError(f'Failed to load the {self._config.model_name} model: {reason}') from exception
+        finally:
+            logging.getLogger('audio_separator').removeHandler(capture)
         self.separator = separator
         self._model = _require_mdxc_model(separator)
         self._install_progress_callback()
