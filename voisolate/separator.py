@@ -476,33 +476,42 @@ class Separator:
         work = output_path.parent / work_directory_for(input_path, self.mode).name
         manifest_path = work / 'stages.json'
         conditions = self._stage_conditions(input_path)
-        manifest = _read_manifest(manifest_path)
-        if manifest is not None and any(manifest.get(key) != value for key, value in conditions.items()):
-            shutil.rmtree(work, ignore_errors=True)
-            manifest = None
         work.mkdir(parents=True, exist_ok=True)
+        # ロックを取ってから前回の条件を読み、条件が違えばロックファイル以外を消して作り直す
+        ## Windows では開いているロックファイルを消せないので、フォルダごとの削除はロックを外した後に行う
         lock = _WorkLock(work)
+        should_remove = False
         try:
-            return self._run_stages(
-                input_path,
-                output_path,
-                work,
-                manifest_path,
-                conditions,
-                manifest,
-                input_rate,
-                input_frames,
-                input_channels,
-                selected_stem,
-                output_dir,
-                keep_intermediate,
-                should_match_input_format,
-                protected,
-                effective_overwrite,
-                started_at,
-            )
+            manifest = _read_manifest(manifest_path)
+            if manifest is not None and any(manifest.get(key) != value for key, value in conditions.items()):
+                _remove_stage_files(work)
+                manifest = None
+            try:
+                return self._run_stages(
+                    input_path,
+                    output_path,
+                    work,
+                    manifest_path,
+                    conditions,
+                    manifest,
+                    input_rate,
+                    input_frames,
+                    input_channels,
+                    selected_stem,
+                    output_dir,
+                    keep_intermediate,
+                    should_match_input_format,
+                    protected,
+                    effective_overwrite,
+                    started_at,
+                )
+            except _NoReferenceMatch:
+                should_remove = True
+                raise
         finally:
             lock.release()
+            if should_remove:
+                shutil.rmtree(work, ignore_errors=True)
 
     def _run_stages(
         self,
@@ -569,9 +578,8 @@ class Separator:
             _write_manifest(manifest_path, conditions)
         if self.mode is SeparationMode.Subtract:
             if not reference_applied:
-                # 一致なしのスキップは失敗ではないので、再開の材料にならない作業フォルダを残さない
-                shutil.rmtree(work, ignore_errors=True)
-                raise ValueError('No reference matched; input was skipped.')
+                # 一致なしのスキップは失敗ではないので、呼び出し元がロックを外した後に作業フォルダを消す
+                raise _NoReferenceMatch('No reference matched; input was skipped.')
             report_progress(self._on_progress_detail, ProgressUpdate('save', 0, 1, 'files'))
             with AudioSource(model_input) as subtracted:
                 output_rate = subtracted.sample_rate
@@ -998,6 +1006,27 @@ def _write_instrumental_wav(
         on_progress_detail=on_progress_detail,
         subtract_path=vocals_path,
     )
+
+
+class _NoReferenceMatch(ValueError):
+    """subtract で参照が一致せず、入力をスキップしたことを表す。"""
+
+
+def _remove_stage_files(work: Path) -> None:
+    """
+    作業フォルダの中身をロックファイルだけ残して消す。
+
+    Args:
+        work (Path): ロック中の作業フォルダ
+    """
+
+    for child in work.iterdir():
+        if child.name == 'lock':
+            continue
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+        else:
+            child.unlink(missing_ok=True)
 
 
 class _WorkLock:
