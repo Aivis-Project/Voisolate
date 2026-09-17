@@ -1,14 +1,24 @@
 """Voisolate のコマンドラインインターフェース。"""
 
+import time
 from collections.abc import Iterable
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 import typer
-from rich.console import Console
-from rich.progress import Progress
+from rich.console import Console, Group
+from rich.live import Live
+from rich.progress_bar import ProgressBar
+from rich.rule import Rule
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
 
-from voisolate import SeparationMode, Separator, Stem, is_processed_audio, output_path_for
+from voisolate import ProgressUpdate, SeparationMode, Separator, Stem, is_processed_audio, output_path_for
+from voisolate.progress import ProgressStage
+from voisolate.separator import PRODUCT_VERSION
 
 
 app = typer.Typer(
@@ -24,6 +34,243 @@ MEDIA_EXTENSIONS = {
     '.mp4', '.mkv', '.mka', '.webm', '.mov', '.avi', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.ac3',
     '.eac3', '.dts', '.caf',
 }
+
+
+class CLIProgress:
+    """工程別の実処理数を表示し、保存先と結果を端末の履歴へ残す。"""
+
+    LABELS: ClassVar[dict[ProgressStage, str]] = {
+        'references': 'Prepare references',
+        'decode': 'Decode input',
+        'search': 'Search references',
+        'align': 'Align references',
+        'subtract': 'Subtract references',
+        'separate': 'Big Beta 7',
+        'denoise': 'Bleed Suppressor',
+        'ensemble': 'Combine vocals',
+        'save': 'Save outputs',
+    }
+    STATUS: ClassVar[dict[str, tuple[str, str]]] = {
+        'running': ('RUN:', 'bold cyan'),
+        'completed': ('DONE:', 'green'),
+        'skipped': ('SKIP:', 'yellow'),
+        'failed': ('FAIL:', 'bold red'),
+        'cancelled': ('STOP:', 'yellow'),
+        'waiting': ('WAIT:', 'dim'),
+    }
+
+    def __init__(self, mode: SeparationMode, stem: Stem, references: int, files: int) -> None:
+        """
+        選択された処理に必要な工程を、実行順に表示する。
+
+        Args:
+            mode (SeparationMode): 今回の処理モード
+            stem (Stem): 保存する音声の種類
+            references (int): 参照ファイルの件数
+            files (int): 起動時に確定した入力の件数
+        """
+
+        # モードと参照指定から、この実行に含まれる工程を並べる
+        self.stages: list[ProgressStage] = ['decode']
+        if references:
+            self.stages = ['references', 'decode', 'search', 'align', 'subtract']
+        if mode in (SeparationMode.Separate, SeparationMode.Ensemble):
+            self.stages.append('separate')
+        if mode in (SeparationMode.Denoise, SeparationMode.Ensemble):
+            self.stages.append('denoise')
+        if mode is SeparationMode.Ensemble:
+            self.stages.append('ensemble')
+        self.stages.append('save')
+        # ファイルごとの工程表示と、バッチ全体の結果を分けて保持する
+        self.files = files
+        self.completed = 0
+        self.succeeded = 0
+        self.skipped = 0
+        self.failed = 0
+        self.started = time.monotonic()
+        self.updates: dict[ProgressStage, ProgressUpdate] = {}
+        self.details: dict[ProgressStage, ProgressUpdate] = {}
+        self.logged: dict[ProgressStage, tuple[str, float, float]] = {}
+        self.outcome: str | None = None
+        self.live = Live(console=console, get_renderable=self.render, refresh_per_second=8, transient=True)
+        # 実行条件は画面更新の外へ出し、端末の履歴にも残す
+        console.print(Rule(f'Voisolate {PRODUCT_VERSION}', style='bold cyan'))
+        settings = Table.grid(padding=(0, 2))
+        settings.add_column(style='bold')
+        settings.add_column()
+        settings.add_row('Mode:', mode.value)
+        settings.add_row(
+            'Output:', f'{"Subtracted audio" if mode is SeparationMode.Subtract else stem.value} · 24-bit FLAC'
+        )
+        settings.add_row('References:', f'{references} files')
+        console.print(settings)
+
+    def start_file(self, path: Path, index: int) -> None:
+        """
+        次のファイルの工程を初期化し、ファイル間を横罫線で区切る。
+
+        Args:
+            path (Path): 現在の入力ファイル
+            index (int): 全入力の中での順番 (1から開始)
+        """
+
+        self.updates.clear()
+        self.details.clear()
+        self.logged.clear()
+        self.outcome = None
+        self.started = time.monotonic()
+        console.print(Rule(Text(f'File {index} of {self.files}: {path.name}'), style='cyan'))
+
+    def update(self, update: ProgressUpdate) -> None:
+        """
+        計算側から届いた完了数を保持し、保存先とログを必要な間隔で出す。
+
+        Args:
+            update (ProgressUpdate): 工程または工程内の処理の実際の完了数
+        """
+
+        # 工程内の完了通知は補足欄だけへ反映し、工程全体の完了と区別する
+        if update.step:
+            self.details[update.stage] = update
+            self.updates.setdefault(update.stage, ProgressUpdate(update.stage))
+            if update.status == 'running' and self.updates[update.stage].status != 'running':
+                self.updates[update.stage] = ProgressUpdate(update.stage)
+        else:
+            previous = self.updates.get(update.stage)
+            # 工程完了だけの通知でも、最後に確認したチャンク数を表示に残す
+            if update.status == 'completed' and update.total is None and previous is not None:
+                update = replace(update, completed=previous.completed, total=previous.total, unit=previous.unit)
+            self.updates[update.stage] = update
+            if update.detail or update.status != 'running':
+                self.details.pop(update.stage, None)
+        # 保存完了の通知は完成ファイルの配置後に届くため、その時点で保存先を案内する
+        if update.stage == 'save' and update.step == 'Write FLAC' and update.status == 'completed':
+            console.print(Text(f'Saved: {update.detail}', style='green'))
+
+        # リダイレクト先には上書き描画を送らず、工程の変化と実際の進捗を間引いて記録する
+        if console.is_terminal is False:
+            now = time.monotonic()
+            fraction = update.completed / update.total if update.total else 0.0
+            previous_status, previous_fraction, logged_at = self.logged.get(update.stage, ('', -1.0, 0.0))
+            should_log = (
+                not update.step and (update.status != previous_status or fraction >= previous_fraction + 0.1)
+            ) or now - logged_at >= 10
+            if should_log:
+                label, _ = self.STATUS[update.status]
+                amount = (
+                    f'{update.completed:,}/{update.total:,} {update.unit}'
+                    if update.total is not None
+                    else update.detail
+                )
+                if update.total is None and update.unit == 'microseconds':
+                    amount = f'{update.completed / 1_000_000:.2f}s decoded'
+                description = f'{update.step}: {amount}' if update.step else amount
+                console.print(f'{label} {self.LABELS[update.stage]} · {description}', markup=False)
+                self.logged[update.stage] = (update.status, fraction, now)
+
+    def finish_file(self, outcome: str) -> None:
+        """
+        成功、スキップ、失敗を別々に集計して、ファイルの完了表示を確定する。
+
+        Args:
+            outcome (str): completed、skipped、failed、cancelled のいずれか
+        """
+
+        self.outcome = outcome
+        self.completed += 1
+        self.succeeded += int(outcome == 'completed')
+        self.skipped += int(outcome == 'skipped')
+        self.failed += int(outcome == 'failed')
+        if console.is_terminal:
+            self.live.refresh()
+            console.print(self.render())
+
+    def render(self) -> Group:
+        """
+        現在の工程と全体の完了件数を、端末の幅に合わせて組み立てる。
+
+        Returns:
+            Group: 工程一覧、実処理数の補足、ファイルの集計と経過時間
+        """
+
+        # 状態と数値の幅を固定し、残った端末幅を進捗バーへ割り当てる
+        table = Table.grid(expand=True, padding=(0, 1))
+        table.add_column(width=5)
+        table.add_column(width=24)
+        table.add_column(ratio=1)
+        table.add_column(width=7, justify='right')
+        table.add_column(width=19, justify='right')
+        active_detail: ProgressUpdate | None = None
+        for stage in self.stages:
+            update = self.updates.get(stage)
+            status = update.status if update is not None else 'waiting'
+            if status == 'running' and self.outcome in ('failed', 'skipped', 'cancelled'):
+                status = self.outcome
+            label, style = self.STATUS[status]
+            percent = ''
+            count = ''
+            bar: ProgressBar | Spinner | Text = Text('')
+            # 総数が既知の処理は割合を示し、未知の処理は実行中の表示だけを更新する
+            if update is not None and status in ('running', 'completed'):
+                if update.total:
+                    percent = (
+                        f'{min(100.0 if status == "completed" else 99.9, update.completed / update.total * 100):.1f}%'
+                    )
+                    bar = ProgressBar(
+                        total=update.total, completed=update.completed, complete_style='cyan', finished_style='green'
+                    )
+                    count = f'{update.completed:,}/{update.total:,} {update.unit}'
+                elif status == 'completed':
+                    percent = '100.0%'
+                    bar = ProgressBar(total=1, completed=1, finished_style='green')
+                else:
+                    bar = Spinner('dots', style='cyan')
+                    count = f'{update.completed / 1_000_000:.1f}s decoded' if update.unit == 'microseconds' else ''
+            table.add_row(
+                Text(label, style=style),
+                Text(self.LABELS[stage], style=style),
+                bar,
+                Text(percent),
+                Text(count, style='dim'),
+            )
+            if status == 'running':
+                active_detail = self.details.get(stage) or update
+
+        # 主工程の下に、候補数やチャンク数など、現在の処理を説明する数値を出す
+        detail_table = Table.grid(expand=True, padding=(0, 1))
+        if active_detail is not None:
+            detail_table.add_column(ratio=1)
+            detail_table.add_column(width=7, justify='right')
+            detail = active_detail
+            description = detail.step or detail.detail
+            percent = ''
+            if detail.step and detail.total:
+                description += f': {detail.completed:,}/{detail.total:,} {detail.unit}'
+                percent = f'{min(100.0 if detail.status == "completed" else 99.9, detail.completed / detail.total * 100):.1f}%'
+            elif detail.unit == 'microseconds':
+                description += f': {detail.completed / 1_000_000:.2f}s decoded'
+            detail_table.add_row(Text(f'       {description}', style='cyan'), Text(percent))
+            if detail.step and detail.detail:
+                detail_table.add_row(Text(f'       {detail.detail}', style='dim'), Text(''))
+        # 入力の形式と実測した経過時間を示す
+        decoded = self.updates.get('decode')
+        input_info = (
+            Text(f'Input: {decoded.detail}', style='dim')
+            if decoded is not None and decoded.status == 'completed'
+            else Text('')
+        )
+        elapsed = int(time.monotonic() - self.started)
+        summary = Text(
+            f'Files: {self.completed}/{self.files}   Succeeded: {self.succeeded}   Skipped: {self.skipped}   Failed: {self.failed}'
+        )
+        return Group(
+            input_info,
+            table,
+            detail_table,
+            Rule(style='dim'),
+            summary,
+            Text(f'Elapsed: {elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}', style='dim'),
+        )
 
 
 def _expand_inputs(paths: Iterable[Path]) -> list[Path]:
@@ -142,26 +389,22 @@ def main(
     failures: list[tuple[Path, str]] = []
     skipped = 0
     succeeded = 0
-    progress = Progress()
-    task_id = progress.add_task(f'Files 0/{len(inputs)}', total=len(inputs))
+    progress = CLIProgress(mode, stem, len(reference_paths), len(inputs))
 
-    def report(stage: str, filename: str) -> None:
-        progress.console.print(f'{filename}: {stage}')
-
-    with progress:
-        with Separator(mode=mode, references=reference_paths, on_progress=report) as separator:
+    with progress.live if console.is_terminal else nullcontext():
+        with Separator(mode=mode, references=reference_paths, on_progress_detail=progress.update) as separator:
             for index, input_path in enumerate(inputs, 1):
-                progress.update(task_id, description=f'Files {index}/{len(inputs)}')
+                progress.start_file(input_path, index)
                 if is_processed_audio(input_path) and not reprocess:
-                    console.print(f'Skipped {input_path} (already processed; use --reprocess)')
+                    console.print(f'Skipped: {input_path} (already processed; use --reprocess)', markup=False)
                     skipped += 1
-                    progress.advance(task_id)
+                    progress.finish_file('skipped')
                     continue
                 expected = _expected_outputs(input_path, mode, stem, output_dir)
                 if all(path.exists() for path in expected) and not force:
-                    console.print(f'Skipped {input_path} (output exists; use --force)')
+                    console.print(f'Skipped: {input_path} (output exists; use --force)', markup=False)
                     skipped += 1
-                    progress.advance(task_id)
+                    progress.finish_file('skipped')
                     continue
                 try:
                     result = separator.separate_file(
@@ -176,15 +419,24 @@ def main(
                     if references and mode is not SeparationMode.Subtract and not result.reference_applied:
                         console.print(f'WARNING: no reference matched for {input_path}; model extraction continued')
                     succeeded += 1
+                    progress.finish_file('completed')
                 except ValueError as exception:
                     if mode is SeparationMode.Subtract and 'No reference matched' in str(exception):
                         console.print(f'WARNING: no reference matched; skipped {input_path}')
                         skipped += 1
+                        progress.finish_file('skipped')
                     else:
                         failures.append((input_path, str(exception)))
+                        progress.finish_file('failed')
                 except Exception as exception:
                     failures.append((input_path, str(exception)))
-                progress.advance(task_id)
+                    progress.finish_file('failed')
+                except KeyboardInterrupt:
+                    progress.outcome = 'cancelled'
+                    if console.is_terminal:
+                        console.print(progress.render())
+                    raise
+    console.print(Rule('Processing finished', style='cyan'))
     console.print(f'Completed: {succeeded}, skipped: {skipped}, failed: {len(failures)}')
     if failures:
         for path, reason in failures:

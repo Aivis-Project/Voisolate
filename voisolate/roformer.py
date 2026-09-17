@@ -6,7 +6,10 @@ import gc
 import logging
 import shutil
 import subprocess
-from collections.abc import Iterable
+import time
+from collections import deque
+from collections.abc import Iterable, Iterator, Sized
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -16,6 +19,8 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import numpy as np
 import soundfile as sf
 
+from voisolate.progress import DetailedProgressCallback, ProgressUpdate, report_progress
+
 
 if TYPE_CHECKING:
     from audio_separator.separator import Separator
@@ -23,6 +28,12 @@ if TYPE_CHECKING:
 
 
 type RoformerMode = Literal['separate', 'denoise']
+
+
+_MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None, str] | None] = ContextVar(
+    'voisolate_model_progress',
+    default=None,
+)
 
 
 MODEL_FILE_DIR = Path.home() / '.cache' / 'audio-separator'
@@ -136,20 +147,28 @@ class RoformerSeparator:
     分離モデルが作るステムのうち、モードに対応する1つだけを保存する。
     """
 
-    def __init__(self, mode: Literal['separate', 'denoise'], output_dir: Path) -> None:
+    def __init__(
+        self,
+        mode: Literal['separate', 'denoise'],
+        output_dir: Path,
+        *,
+        on_progress_detail: DetailedProgressCallback | None = None,
+    ) -> None:
         """
         指定されたモードのモデルをロードする。
 
         Args:
             mode (Literal['separate', 'denoise']): Big Beta 7 または Bleed Suppressor の選択
             output_dir (Path): モデルが作る一時音声の保存先
+            on_progress_detail (DetailedProgressCallback | None): モデルのロードと推論の完了数を受け取る通知先
 
         Raises:
             RuntimeError: 指定したモデルを MDXC モデルとして確認できない場合
         """
 
         # 次の入力でも同じモデルを使うか、上位の分離処理が判断するための方式
-        self.mode = mode
+        self.mode: RoformerMode = mode
+        self._on_progress_detail = on_progress_detail
         # モデルの取得元と出力ステムを、初期化と separate_file() で共有する
         self._config = ROFORMER_MODE_CONFIGS[mode]
         # 推論中の入力変換と生成音声を置き、separate_file() の終了時に回収する
@@ -161,6 +180,7 @@ class RoformerSeparator:
         # 1回の分離で作る入力変換用一時ディレクトリを保持し、短尺パディングの保存先にも使う
         self._temporary_input_dir: Path | None = None
 
+        report_progress(on_progress_detail, ProgressUpdate(mode, detail='Prepare model files'))
         self._prepare_local_model_files()
         separator_class = _load_separator_class()
         # モデルのサンプルレートと音量補正をそろえ、後段では同じ振幅のまま保存する
@@ -176,10 +196,11 @@ class RoformerSeparator:
             # 工程ごとの INFO ログは Rich の進捗表示を崩すため、警告以上だけを通す
             log_level=logging.WARNING,
         )
+        report_progress(on_progress_detail, ProgressUpdate(mode, detail='Load model'))
         separator.load_model(model_filename=self._config.model_name)
         self.separator = separator
         self._model = _require_mdxc_model(separator)
-        self._disable_progress_bars()
+        self._install_progress_callback()
         self._reduce_target_roformer_memory()
         self._preferred_device = str(self._active_model().torch_device)
 
@@ -223,10 +244,17 @@ class RoformerSeparator:
                 scaled_source = self._scale_input(prepared_source, input_scale)
                 model_input_path = self._prepare_short_input(scaled_source)
                 output_name = f'{target_path.stem}-{self.mode}'
-                output_files = separator.separate(
-                    str(model_input_path),
-                    custom_output_names={self._config.output_stem: output_name},
+                # 通知先をこの呼び出しへ結び付け、別の分離器の tqdm は元の動作を保つ
+                token = _MODEL_PROGRESS.set(
+                    (self.mode, self._on_progress_detail, str(self._active_model().torch_device))
                 )
+                try:
+                    output_files = separator.separate(
+                        str(model_input_path),
+                        custom_output_names={self._config.output_stem: output_name},
+                    )
+                finally:
+                    _MODEL_PROGRESS.reset(token)
                 if len(output_files) == 0:
                     raise RuntimeError(f'Roformer produced no output. source: {source_path}')
                 generated_path = Path(output_files[0])
@@ -287,15 +315,69 @@ class RoformerSeparator:
         self.move_to(self._preferred_device)
 
     @staticmethod
-    def _disable_progress_bars() -> None:
-        """Rich の2段表示を保つため audio-separator 内部の tqdm を無効にする。"""
+    @cache
+    def _install_progress_callback() -> None:
+        """既存の推論ループから、チャンクの計算完了を取り出す。"""
 
+        # モデルを使う段階でだけ torch を読み込み、減算単独の起動を軽く保つ
+        import torch
         from audio_separator.separator.architectures import mdxc_separator
 
-        def passthrough(items: Iterable[Any]) -> Iterable[Any]:
-            return items
+        original_tqdm = mdxc_separator.tqdm
 
-        mdxc_separator.tqdm = passthrough
+        def track_chunks(items: Iterable[Any], *args: Any, **kwargs: Any) -> Iterator[Any]:
+            """
+            上流の各反復が終わった後に、実際に完了したチャンク数を通知する。
+
+            Args:
+                items (Iterable[Any]): 上流が推論するチャンクの列
+                *args (Any): 上流の tqdm に渡す位置引数
+                **kwargs (Any): 上流の tqdm に渡すキーワード引数
+
+            Yields:
+                Any: 上流が次に推論するチャンク
+            """
+
+            # Voisolate の呼び出しだけ通知を取り出し、同じプロセスの別用途は上流へ戻す
+            context = _MODEL_PROGRESS.get()
+            if context is None:
+                yield from original_tqdm(items, *args, **kwargs)
+                return
+            stage, callback, device = context
+            if callback is None:
+                yield from items
+                return
+            # ループ本体が終了してから数えることで、投入予定数と完了数を区別する
+            total = len(items) if isinstance(items, Sized) else None
+            completed = 0
+            pending: deque[torch.cuda.Event] = deque()
+            report_progress(callback, ProgressUpdate(stage, 0, total, 'chunks', detail='Model inference'))
+            for item in items:
+                yield item
+                # CUDA は計算の投入と完了が異なるため、同じストリームの完了イベントを確認する
+                ## 各チャンクで強制同期せず、推論と進捗確認を並行して進める
+                if device.startswith('cuda'):
+                    event = torch.cuda.Event()
+                    event.record(torch.cuda.current_stream(device))
+                    pending.append(event)
+                    while pending and pending[0].query():
+                        pending.popleft()
+                        completed += 1
+                else:
+                    completed += 1
+                report_progress(callback, ProgressUpdate(stage, completed, total, 'chunks', detail='Model inference'))
+            # 最後に投入した計算も、完了した順に通知してから出力の後処理へ進む
+            while pending:
+                if pending[0].query():
+                    pending.popleft()
+                    completed += 1
+                    report_progress(
+                        callback, ProgressUpdate(stage, completed, total, 'chunks', detail='Model inference')
+                    )
+                else:
+                    time.sleep(0.05)
+
+        mdxc_separator.tqdm = track_chunks
 
     def _prepare_local_model_files(self) -> None:
         """Big Beta 7 の本体と設定を共有キャッシュへ配置する。"""
@@ -483,7 +565,9 @@ class RoformerSeparator:
         sf.write(padded_path, padded_audio, source_sample_rate, format='WAV', subtype='FLOAT')
         return padded_path
 
-    def _publish_output(self, generated_path: Path, source_path: Path, target_path: Path, input_scale: float = 1.0) -> None:
+    def _publish_output(
+        self, generated_path: Path, source_path: Path, target_path: Path, input_scale: float = 1.0
+    ) -> None:
         """
         分離結果をステレオ・44.1kHz・float32 へそろえ、元の再生時間へ切り詰めて保存する。
 
@@ -525,10 +609,26 @@ class RoformerSeparator:
                 ) as output,
             ):
                 remaining = expected_frames
+                report_progress(
+                    self._on_progress_detail,
+                    ProgressUpdate(self.mode, 0, expected_frames, 'samples', 'Restore output level'),
+                )
                 while remaining > 0:
                     audio = source.read(min(remaining, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True)
                     if generated_info.channels == 1:
                         audio = np.repeat(audio, 2, axis=1)
                     output.write(np.asarray(audio / np.float32(input_scale), dtype=np.float32))
                     remaining -= len(audio)
+                    report_progress(
+                        self._on_progress_detail,
+                        ProgressUpdate(
+                            self.mode, expected_frames - remaining, expected_frames, 'samples', 'Restore output level'
+                        ),
+                    )
             temporary_path.replace(target_path)
+        report_progress(
+            self._on_progress_detail,
+            ProgressUpdate(
+                self.mode, expected_frames, expected_frames, 'samples', 'Restore output level', status='completed'
+            ),
+        )

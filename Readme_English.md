@@ -28,6 +28,7 @@ uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 
 Model inference runs on NVIDIA GPUs or on the CPU. A GPU is recommended for long recordings.  
 Reference matching and cancellation always run on the CPU.  
+Cancellation reserves one CPU core when choosing its worker count. Actual concurrency depends on the stage and available audio segments.  
 `uv sync` installs the CUDA 13.0 build of PyTorch on Windows x64 and Linux x64; when installing the wheel elsewhere, provide the PyTorch build for that environment.
 
 The separation models are downloaded on first use into `~/.cache/audio-separator/`.  
@@ -170,6 +171,24 @@ with Separator(mode='ensemble', references=['music.wav'], on_progress=print) as 
     first = separator.separate_file('first.wav', stem='both')
     second = separator.separate_file('second.wav', output_dir='processed')
 ```
+
+Pass `on_progress_detail` to receive progress within each stage.  
+`ProgressUpdate.completed` and `total` count actual search windows, inference chunks, or written samples, as indicated by `unit`.  
+A `total` of `None` means the total is unknown; `status='completed'` marks completion.  
+Updates with a `step` describe work within a stage, so completing a step does not complete the entire stage.
+
+```python
+from voisolate import ProgressUpdate, Separator
+
+def report(update: ProgressUpdate) -> None:
+    print(update.stage, update.step, update.completed, update.total, update.unit, update.status)
+
+with Separator(references=['music.wav'], on_progress_detail=report) as separator:
+    result = separator.separate_file('recording.wav')
+```
+
+The CLI uses the same updates to display stage percentages and counts, including for a single input file.  
+Overall progress counts completed files, and the time display shows actual elapsed time.
 
 Use `separate()` for NumPy arrays.  
 Pass float32 audio, one-dimensional for mono or `(samples, channels)` for multichannel.  

@@ -27,7 +27,8 @@ uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 ```
 
 モデルによる分離は NVIDIA GPU または CPU で実行します。  
-長い音声には NVIDIA GPU を推奨します。参照音源との対応検索と減算は CPU で処理します。
+長い音声には NVIDIA GPU を推奨します。参照音源との対応検索と減算は CPU で処理します。  
+参照減算は他の操作へ1コア分を残す並列数を上限とし、工程と音声区間の数に応じて CPU を使います。
 
 `uv sync` では Windows x64 と Linux x64 に CUDA 13.0 版の PyTorch が入ります。  
 wheel のインストール先では、その環境で使用する PyTorch を用意してください。
@@ -172,6 +173,24 @@ with Separator(mode='ensemble', references=['music.wav'], on_progress=print) as 
     first = separator.separate_file('first.wav', stem='both')
     second = separator.separate_file('second.wav', output_dir='processed')
 ```
+
+工程内の進み具合も受け取る場合は、`on_progress_detail` を指定します。  
+`ProgressUpdate` の `completed` と `total` は、検索窓・推論チャンク・保存サンプルなどの実処理数です。  
+`total` が `None` の処理は総数が未確定で、`status` が `completed` になった時点で完了です。  
+`step` がある通知は工程内の詳細を表すため、その完了と工程全体の完了を分けて扱ってください。
+
+```python
+from voisolate import ProgressUpdate, Separator
+
+def report(update: ProgressUpdate) -> None:
+    print(update.stage, update.step, update.completed, update.total, update.unit, update.status)
+
+with Separator(references=['music.wav'], on_progress_detail=report) as separator:
+    result = separator.separate_file('recording.wav')
+```
+
+CLI も同じ通知を使い、1ファイルの処理でも工程ごとの割合と処理数を表示します。  
+全体はファイルの完了件数で示し、時間は実測の経過時間を表示します。
 
 NumPy 波形には `separate()` を使います。  
 配列は float32 とし、モノラルなら1次元、複数チャンネルなら `(サンプル数, チャンネル数)` の2次元で渡してください。  

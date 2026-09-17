@@ -3,6 +3,7 @@
 import errno
 import shutil
 import threading
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,11 +12,22 @@ import numpy as np
 import pytest
 import soundfile as sf
 import soxr
+from rich.console import Console
 from scipy import signal
 from typer.testing import CliRunner
 
-from voisolate import Canceller, ProgressUpdate, ReferenceTracks, cancel, cancel_file, read_voisolate_tags
-from voisolate.__main__ import app
+from voisolate import (
+    Canceller,
+    ProgressUpdate,
+    ReferenceTracks,
+    SeparationMode,
+    Separator,
+    Stem,
+    cancel,
+    cancel_file,
+    read_voisolate_tags,
+)
+from voisolate.__main__ import CLIProgress, app
 from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
@@ -121,6 +133,66 @@ def test_parallel_cancellation_keeps_audio_and_reports_real_counts(
         assert counts[-1].status == 'completed'
         assert counts[-1].completed == counts[-1].total
         assert [update.completed for update in counts] == sorted(update.completed for update in counts)
+
+
+@pytest.mark.parametrize('width', [80, 120])
+def test_cli_status_labels_have_colons_and_do_not_round_up_completion(width: int) -> None:
+    """状態にコロンを付け、処理途中の丸めで完了と表示することを防ぐ。"""
+
+    stream = StringIO()
+    terminal = Console(file=stream, width=width, color_system=None, force_terminal=True)
+    with patch('voisolate.__main__.console', terminal):
+        progress = CLIProgress(SeparationMode.Ensemble, Stem.Both, 1, 1)
+        progress.update(ProgressUpdate('decode', status='completed'))
+        progress.update(ProgressUpdate('search', 9999, 10000, 'windows'))
+        terminal.print(progress.render())
+        progress.finish_file('failed')
+    rendered = stream.getvalue()
+    assert all(label in rendered for label in ('DONE:', 'RUN:', 'WAIT:', 'FAIL:'))
+    assert '99.9%' in rendered
+    assert '100.0%  9,999' not in rendered
+    assert 'Elapsed:' in rendered
+    assert max(len(line) for line in rendered.splitlines()) <= width
+
+
+def test_flac_progress_completes_only_after_tags_are_saved(tmp_path: Path) -> None:
+    """タグ書き込みが失敗した保存を完了扱いせず、部分ファイルも公開しない。"""
+
+    updates: list[ProgressUpdate] = []
+    source = tmp_path / 'input.wav'
+    target = tmp_path / 'input.voisolate-separate.flac'
+    sf.write(source, np.ones((44100, 2), dtype=np.float32), 44100, subtype='FLOAT')
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        with Separator(mode='separate', on_progress_detail=updates.append) as separator:
+            with patch('mutagen.flac.FLAC.save', side_effect=OSError('Tag write failed')), pytest.raises(OSError):
+                separator.separate_file(source)
+    saved = [update for update in updates if update.stage == 'save' and update.step in ('', 'Write FLAC')]
+    assert any(update.completed == 44100 for update in saved)
+    assert all(update.status != 'completed' for update in saved)
+    assert target.exists() is False
+
+
+def test_separator_keeps_legacy_callback_and_reports_saved_outputs(tmp_path: Path) -> None:
+    """既存の工程通知を維持し、両ステムが配置された後に保存完了を通知する。"""
+
+    source = tmp_path / 'input.wav'
+    sf.write(source, np.full((44100, 2), 0.1, dtype=np.float32), 44100, subtype='FLOAT')
+    updates: list[ProgressUpdate] = []
+    legacy: list[tuple[str, str]] = []
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        with Separator(
+            mode='separate',
+            on_progress=lambda stage, filename: legacy.append((stage, filename)),
+            on_progress_detail=updates.append,
+        ) as separator:
+            result = separator.separate_file(source, stem='both')
+    assert [stage for stage, _ in legacy] == ['decode', 'Big Beta 7', 'save']
+    saved = [update for update in updates if update.stage == 'save' and update.status == 'completed']
+    assert saved[-1].completed == saved[-1].total == 2
+    assert result.output_path is not None and result.output_path.exists()
+    assert all(Path(update.detail).exists() for update in saved if update.step == 'Write FLAC')
 
 
 def test_reference_tracks_equal_precombined_channels(tmp_path: Path) -> None:
