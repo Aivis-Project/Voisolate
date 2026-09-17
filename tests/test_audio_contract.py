@@ -1126,6 +1126,48 @@ def test_separator_resumes_from_completed_stages(tmp_path: Path) -> None:
     assert calls == ['subtract', 'separate', 'denoise']
 
 
+def test_segmented_inference_joins_segments_without_gaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """区画ごとの推論結果を余白のクロスフェードでつなぎ、同じ出力なら元の波形が保たれる。"""
+
+    from voisolate import roformer
+
+    monkeypatch.setattr(roformer, 'SEGMENT_SECONDS', 4)
+    rng = np.random.default_rng(0)
+    frames = 44100 * 13 + 777
+    audio = np.asarray(rng.standard_normal((frames, 2)) * 0.3, dtype=np.float32)
+    source = tmp_path / 'input.wav'
+    sf.write(source, audio, 44100, subtype='FLOAT')
+    calls: list[int] = []
+
+    def separate(path: str, custom_output_names: dict[str, str]) -> list[str]:
+        generated = tmp_path / f'{custom_output_names["Vocals"]}.wav'
+        shutil.copyfile(path, generated)
+        calls.append(sf.info(path).frames)
+        return [str(generated)]
+
+    model = roformer.RoformerSeparator.__new__(roformer.RoformerSeparator)
+    model.mode = 'separate'
+    model.output_dir = tmp_path
+    model._temporary_input_dir = None
+    model._on_progress_detail = None
+    model._config = roformer.ROFORMER_MODE_CONFIGS['separate']
+    model.separator = SimpleNamespace(separate=separate, torch_device='cpu')
+    model._model = SimpleNamespace(
+        torch_device='cpu',
+        overlap=2,
+        model_data={'model': {'stft_hop_length': 441}, 'audio': {}, 'inference': {'dim_t': 101}},
+        _roformer_chunk_starts=lambda length, chunk, step: list(range(0, length, step)),
+    )
+    merged = model._separate_segments(source, 'input-separate')
+    result, rate = sf.read(merged, dtype='float32')
+    assert rate == 44100
+    # 境界 (4.5秒と8.5秒) はチャンク間隔 (0.5秒) の倍数に置かれ、前後にチャンク2つ分 (2秒) の余白が付く
+    assert len(calls) == 3
+    assert calls[0] == round(44100 * 6.5) and calls[2] == frames - round(44100 * 6.5)
+    assert result.shape == audio.shape
+    np.testing.assert_allclose(result, audio, atol=1e-6)
+
+
 def test_instrumental_is_original_minus_vocals(tmp_path: Path) -> None:
     """インストは元音声から声を引いた差分で、リサンプルを挟んでも符号と配置が保たれる。"""
 

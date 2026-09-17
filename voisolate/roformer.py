@@ -12,6 +12,7 @@ from collections.abc import Iterable, Iterator, Sized
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
+from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -32,7 +33,8 @@ if TYPE_CHECKING:
 type RoformerMode = Literal['separate', 'denoise']
 
 
-_MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None, str] | None] = ContextVar(
+# 工程名、通知先、デバイスに加え、分割推論では完了済みチャンク数の下駄と全区画の総数を持つ
+_MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None, str, int, int | None] | None] = ContextVar(
     'voisolate_model_progress',
     default=None,
 )
@@ -41,6 +43,9 @@ _MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None,
 MODEL_FILE_DIR = Path.home() / '.cache' / 'audio-separator'
 OUTPUT_SAMPLE_RATE = 44100
 NORMALIZATION_THRESHOLD = 0.9
+# audio-separator は入力全体と全長の作業配列を同時に持つため、長い入力はこの長さの区画ごとに推論する
+## 区画の境界はモデルのチャンク間隔にそろえ、余白を付けて推論するので、一括推論と同じ出力になる
+SEGMENT_SECONDS = 1200
 AMPLIFICATION_THRESHOLD = 0.0
 
 BIG_BETA7_REPOSITORY = 'pcunwa/Mel-Band-Roformer-big'
@@ -75,6 +80,62 @@ ROFORMER_MODE_CONFIGS: dict[RoformerMode, RoformerModeConfig] = {
         output_stem='Bleed',
     ),
 }
+
+
+def _resample_file(source_path: Path, target_path: Path, sample_rate: int) -> None:
+    """
+    音声ファイルを区間ごとにリサンプルし、float32 WAV へ書き出す。
+
+    Args:
+        source_path (Path): 読み出す音声
+        target_path (Path): 書き出す WAV
+        sample_rate (int): 出力のサンプルレート
+    """
+
+    import soxr
+
+    with (
+        sf.SoundFile(source_path) as source,
+        sf.SoundFile(
+            target_path, mode='w', samplerate=sample_rate, channels=source.channels, format='WAV', subtype='FLOAT'
+        ) as target,
+    ):
+        # librosa.load と同じ soxr の HQ 設定で、逐次処理でも一括処理と同じサンプルになる
+        resampler = soxr.ResampleStream(source.samplerate, sample_rate, source.channels, dtype='float32')
+        remaining = source.frames
+        while remaining > 0:
+            chunk = source.read(min(remaining, source.samplerate * 30), dtype='float32', always_2d=True)
+            if len(chunk) == 0:
+                break
+            remaining -= len(chunk)
+            target.write(np.asarray(resampler.resample_chunk(chunk, last=remaining <= 0), dtype=np.float32))
+
+
+def _copy_range(source_path: Path, target_path: Path, start: int, stop: int) -> None:
+    """
+    音声ファイルの指定区間を、同じ形式の float32 WAV へ区間ごとに書き出す。
+
+    Args:
+        source_path (Path): 読み出す音声
+        target_path (Path): 書き出す WAV
+        start (int): 開始サンプル
+        stop (int): 終了サンプル (含まない)
+    """
+
+    with (
+        sf.SoundFile(source_path) as source,
+        sf.SoundFile(
+            target_path, mode='w', samplerate=source.samplerate, channels=source.channels, format='WAV', subtype='FLOAT'
+        ) as target,
+    ):
+        source.seek(start)
+        remaining = stop - start
+        while remaining > 0:
+            chunk = source.read(min(remaining, source.samplerate * 30), dtype='float32', always_2d=True)
+            if len(chunk) == 0:
+                break
+            target.write(chunk)
+            remaining -= len(chunk)
 
 
 @cache
@@ -280,26 +341,7 @@ class RoformerSeparator:
                 scaled_source = self._scale_input(prepared_source, input_scale)
                 model_input_path = self._prepare_short_input(scaled_source)
                 output_name = f'{target_path.stem}-{self.mode}'
-                # 通知先をこの呼び出しへ結び付け、別の分離器の tqdm は元の動作を保つ
-                token = _MODEL_PROGRESS.set(
-                    (self.mode, self._on_progress_detail, str(self._active_model().torch_device))
-                )
-                try:
-                    output_files = separator.separate(
-                        str(model_input_path),
-                        custom_output_names={self._config.output_stem: output_name},
-                    )
-                finally:
-                    _MODEL_PROGRESS.reset(token)
-                if len(output_files) == 0:
-                    raise RuntimeError(f'Roformer produced no output. source: {source_path}')
-                generated_path = Path(output_files[0])
-                if generated_path.is_file() is False:
-                    generated_path = self.output_dir / generated_path
-                if generated_path.is_file() is False:
-                    generated_path = self.output_dir / f'{output_name}.wav'
-                if generated_path.is_file() is False:
-                    raise RuntimeError(f'Roformer output was not found. source: {source_path}')
+                generated_path = self._separate_segments(model_input_path, output_name)
                 self._publish_output(generated_path, prepared_source, target_path, input_scale)
             finally:
                 self._temporary_input_dir = None
@@ -310,6 +352,165 @@ class RoformerSeparator:
                     and generated_path.is_file() is True
                 ):
                     generated_path.unlink()
+
+    def _separate_segments(self, source_path: Path, output_name: str) -> Path:
+        """
+        長い入力を区画ごとに推論し、余白をクロスフェードでつないだ1本の出力を返す。
+
+        区画の境界はモデルのチャンク間隔の倍数に置き、各区画の前後にチャンク2つ分の余白を付けます。
+        これで区画の内側ではモデルが一括推論と同じ位置のチャンクを見るため、つなぎ目以外は同じ出力になります。
+        つなぎ目はチャンク間隔1つ分の幅で、前の区画から次の区画へ直線的に混ぜます。
+
+        Args:
+            source_path (Path): float32・2チャンネル以下にそろえたモデル入力
+            output_name (str): audio-separator に渡す出力名
+
+        Returns:
+            Path: モデルの出力 (44.1kHz の WAV)。呼び出し元が回収する
+        """
+
+        source_info = sf.info(source_path)
+        segment_frames = SEGMENT_SECONDS * OUTPUT_SAMPLE_RATE
+        frames = round(source_info.frames * OUTPUT_SAMPLE_RATE / source_info.samplerate)
+        # 端数の区画が短くなりすぎないよう、区画数を丸めてから境界を決める
+        segment_count = max(1, round(frames / segment_frames))
+        if segment_count == 1:
+            return self._run_separator(source_path, output_name, 0, None)
+        temporary_input_dir = self._temporary_input_dir or self.output_dir
+        if source_info.samplerate != OUTPUT_SAMPLE_RATE:
+            # 境界をチャンク間隔に合わせるため、audio-separator と同じ soxr で先に 44.1kHz へそろえる
+            resampled_path = temporary_input_dir / 'resampled-input.wav'
+            _resample_file(source_path, resampled_path, OUTPUT_SAMPLE_RATE)
+            source_path = resampled_path
+            frames = sf.info(source_path).frames
+        model = self._active_model()
+        hop_length, dimension = self._timing_config()
+        chunk_size = hop_length * (dimension - 1)
+        step = chunk_size // model.overlap
+        # 区画の先頭ではチャンク1つ分、末尾では末尾専用のチャンクが加わる分だけ出力が変わるため、余白はチャンク2つ分にする
+        margin = 2 * chunk_size
+        crossfade = step
+        boundaries = [round(index * frames / segment_count / step) * step for index in range(segment_count)]
+        boundaries.append(frames)
+        segments = [(max(0, start - margin), min(frames, stop + margin)) for start, stop in pairwise(boundaries)]
+        chunk_counts = [len(model._roformer_chunk_starts(stop - start, chunk_size, step)) for start, stop in segments]  # pyright: ignore[reportPrivateUsage]
+        total_chunks = sum(chunk_counts)
+        merged_path = self.output_dir / f'{output_name}-merged.wav'
+        segment_path = temporary_input_dir / 'segment.wav'
+        merged: sf.SoundFile | None = None
+        # 前の区画のつなぎ目の波形を保持し、次の区画の同じ位置と直線的に混ぜる
+        pending: np.ndarray | None = None
+        completed_chunks = 0
+        try:
+            for index, (segment_start, segment_stop) in enumerate(segments):
+                _copy_range(source_path, segment_path, segment_start, segment_stop)
+                generated_path = self._run_separator(segment_path, output_name, completed_chunks, total_chunks)
+                completed_chunks += chunk_counts[index]
+                try:
+                    with sf.SoundFile(generated_path) as generated:
+                        if merged is None:
+                            merged = sf.SoundFile(
+                                merged_path,
+                                mode='w',
+                                samplerate=OUTPUT_SAMPLE_RATE,
+                                channels=generated.channels,
+                                format='WAV',
+                                subtype='FLOAT',
+                            )
+                        is_last = index == len(segments) - 1
+                        # 区画の出力の先頭は segment_start に対応する。前後の余白のうち、つなぎ目だけを混合に使う
+                        first_kept = 0 if index == 0 else boundaries[index] - crossfade - segment_start
+                        last_kept = generated.frames if is_last else boundaries[index + 1] + crossfade - segment_start
+                        if generated.frames < last_kept:
+                            raise RuntimeError(f'Roformer output is shorter than the segment. source: {source_path}')
+                        generated.seek(first_kept)
+                        cursor = first_kept
+                        if pending is not None:
+                            head = generated.read(len(pending), dtype='float32', always_2d=True)
+                            ramp = np.linspace(0, 1, len(pending), endpoint=False, dtype=np.float32)[:, None]
+                            merged.write(np.asarray(pending * (1 - ramp) + head * ramp, dtype=np.float32))
+                            cursor += len(head)
+                        keep_stop = last_kept if is_last else last_kept - 2 * crossfade
+                        while cursor < keep_stop:
+                            chunk = generated.read(min(keep_stop - cursor, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True)
+                            if len(chunk) == 0:
+                                break
+                            merged.write(chunk)
+                            cursor += len(chunk)
+                        pending = None if is_last else generated.read(2 * crossfade, dtype='float32', always_2d=True)
+                finally:
+                    generated_path.unlink(missing_ok=True)
+        finally:
+            if merged is not None:
+                merged.close()
+            segment_path.unlink(missing_ok=True)
+        return merged_path
+
+    def _run_separator(self, source_path: Path, output_name: str, completed_chunks: int, total_chunks: int | None) -> Path:
+        """
+        audio-separator に1回の推論を任せ、生成された WAV の場所を返す。
+
+        Args:
+            source_path (Path): モデルへ渡す音声
+            output_name (str): audio-separator に渡す出力名
+            completed_chunks (int): 分割推論で先に完了したチャンク数 (通知の下駄)
+            total_chunks (int | None): 分割推論の全チャンク数 (1回で推論する場合は None)
+
+        Returns:
+            Path: 生成された WAV
+        """
+
+        separator = self.separator
+        if separator is None:
+            raise RuntimeError('The Roformer separator has been released.')
+        # 通知先をこの呼び出しへ結び付け、別の分離器の tqdm は元の動作を保つ
+        token = _MODEL_PROGRESS.set(
+            (self.mode, self._on_progress_detail, str(self._active_model().torch_device), completed_chunks, total_chunks)
+        )
+        try:
+            output_files = separator.separate(
+                str(source_path),
+                custom_output_names={self._config.output_stem: output_name},
+            )
+        finally:
+            _MODEL_PROGRESS.reset(token)
+        if len(output_files) == 0:
+            raise RuntimeError(f'Roformer produced no output. source: {source_path}')
+        generated_path = Path(output_files[0])
+        if generated_path.is_file() is False:
+            generated_path = self.output_dir / generated_path
+        if generated_path.is_file() is False:
+            generated_path = self.output_dir / f'{output_name}.wav'
+        if generated_path.is_file() is False:
+            raise RuntimeError(f'Roformer output was not found. source: {source_path}')
+        return generated_path
+
+    def _timing_config(self) -> tuple[int, int]:
+        """
+        モデルの STFT 間隔とチャンクのフレーム数を設定から取り出す。
+
+        Returns:
+            tuple[int, int]: STFT の間隔と、1チャンクのフレーム数 (dim_t)
+        """
+
+        model = self._active_model()
+        model_data = model.model_data
+        if not isinstance(model_data, dict):
+            raise RuntimeError('The Roformer model configuration is unavailable.')
+        model_config = model_data.get('model')
+        audio_config = model_data.get('audio')
+        inference_config = model_data.get('inference')
+        if (
+            not isinstance(model_config, dict)
+            or not isinstance(audio_config, dict)
+            or not isinstance(inference_config, dict)
+        ):
+            raise RuntimeError('The Roformer timing configuration is unavailable.')
+        hop_length = model_config.get('stft_hop_length') or audio_config.get('hop_length')
+        dimension = inference_config.get('dim_t')
+        if not isinstance(hop_length, int) or not isinstance(dimension, int):
+            raise RuntimeError('The Roformer timing configuration is invalid.')
+        return hop_length, dimension
 
     def release(self) -> None:
         """
@@ -379,15 +580,16 @@ class RoformerSeparator:
             if context is None:
                 yield from original_tqdm(items, *args, **kwargs)
                 return
-            stage, callback, device = context
+            stage, callback, device, offset, grand_total = context
             if callback is None:
                 yield from items
                 return
             # ループ本体が終了してから数えることで、投入予定数と完了数を区別する
-            total = len(items) if isinstance(items, Sized) else None
-            completed = 0
+            ## 分割推論では、先に完了した区画のチャンク数を足して全体の進捗として通知する
+            total = grand_total if grand_total is not None else (len(items) if isinstance(items, Sized) else None)
+            completed = offset
             pending: deque[torch.cuda.Event] = deque()
-            report_progress(callback, ProgressUpdate(stage, 0, total, 'chunks', detail='Model inference'))
+            report_progress(callback, ProgressUpdate(stage, completed, total, 'chunks', detail='Model inference'))
             for item in items:
                 yield item
                 # CUDA は計算の投入と完了が異なるため、同じストリームの完了イベントを確認する
@@ -587,23 +789,7 @@ class RoformerSeparator:
             Path: モデルへ渡す元音声、または無音を追加した一時 WAV
         """
 
-        model = self._active_model()
-        model_data = model.model_data
-        if not isinstance(model_data, dict):
-            raise RuntimeError('The Roformer model configuration is unavailable.')
-        model_config = model_data.get('model')
-        audio_config = model_data.get('audio')
-        inference_config = model_data.get('inference')
-        if (
-            not isinstance(model_config, dict)
-            or not isinstance(audio_config, dict)
-            or not isinstance(inference_config, dict)
-        ):
-            raise RuntimeError('The Roformer timing configuration is unavailable.')
-        hop_length = model_config.get('stft_hop_length') or audio_config.get('hop_length')
-        dimension = inference_config.get('dim_t')
-        if not isinstance(hop_length, int) or not isinstance(dimension, int):
-            raise RuntimeError('The Roformer timing configuration is invalid.')
+        hop_length, dimension = self._timing_config()
         minimum_samples = hop_length * (dimension - 1)
 
         # ヘッダだけを先に読み、必要な入力だけを float32 で読み込む

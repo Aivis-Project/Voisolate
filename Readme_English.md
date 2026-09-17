@@ -32,7 +32,8 @@ Cancellation reserves one CPU core when choosing its worker count. Actual concur
 `uv sync` installs the CUDA 13.0 build of PyTorch on Windows x64 and Linux x64; when installing the wheel elsewhere, provide the PyTorch build for that environment.
 
 The separation models are downloaded on first use into `~/.cache/audio-separator/`.  
-Audio is written to temporary float32 WAV files during processing, so free disk space proportional to the input length is required.
+Audio is written to temporary float32 WAV files during processing, so free disk space proportional to the input length is required.  
+RAM usage does not grow with the input length, so recordings longer than two hours can be processed on a machine with about 24GB of RAM.
 
 ## CLI
 
