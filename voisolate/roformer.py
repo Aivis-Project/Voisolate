@@ -5,7 +5,7 @@ from __future__ import annotations
 import gc
 import logging
 import shutil
-import subprocess
+import sys
 import time
 from collections import deque
 from collections.abc import Iterable, Iterator, Sized
@@ -14,8 +14,10 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+import av
 import numpy as np
 import soundfile as sf
 
@@ -84,11 +86,45 @@ def _load_separator_class() -> type[Separator]:
         type[Separator]: Big Beta 7 と標準モデルを扱える `Separator` の派生クラス
     """
 
-    # audio-separator は torch とモデル関連の依存を読み込むため、ライブラリの import 時には読み込まない
-    from audio_separator.separator import Separator
+    # audio-separator は未使用の ONNX モデルのためにランタイムを必須でインポートするが、
+    ## Voisolate が使う MDXC は PyTorch だけで推論するため、onnxruntime を必須依存にしない
+    missing_runtime = False
+    try:
+        __import__('onnxruntime')
+    except ModuleNotFoundError as exception:
+        if exception.name != 'onnxruntime':
+            raise
+        sys.modules['onnxruntime'] = ModuleType('onnxruntime')
+        missing_runtime = True
+    try:
+        from audio_separator.separator import Separator
+    finally:
+        if missing_runtime:
+            del sys.modules['onnxruntime']
 
     class LocalModelSeparator(Separator):
         """公開一覧に含まれない Big Beta 7 をローカルキャッシュから扱えるようにする。"""
+
+        def setup_accelerated_inferencing_device(self) -> None:
+            """
+            MDXC の PyTorch 転送先を、ONNX Runtime に依存せず選ぶ。
+            """
+
+            import torch
+
+            system_info = self.get_system_info()
+            self.torch_device_cpu = torch.device('cpu')
+            self.torch_device_mps = None
+            if torch.cuda.is_available():
+                self.torch_device = torch.device('cuda')
+            elif (
+                hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() and system_info.processor == 'arm'
+            ):
+                self.torch_device_mps = torch.device('mps')
+                self.torch_device = self.torch_device_mps
+            else:
+                self.torch_device = self.torch_device_cpu
+            self.onnx_execution_provider = None
 
         def list_supported_model_files(self) -> dict[str, dict[str, dict[str, object]]]:
             """
@@ -443,7 +479,7 @@ class RoformerSeparator:
             Path: 元ファイル、または変換した一時 WAV
 
         Raises:
-            RuntimeError: 入力を FFmpeg でデコードできない場合
+            RuntimeError: 入力を PyAV または SoundFile でデコードできない場合
         """
 
         try:
@@ -456,25 +492,45 @@ class RoformerSeparator:
         temporary_input_dir = self._temporary_input_dir or self.output_dir
         temporary_input_dir.mkdir(parents=True, exist_ok=True)
         converted_path = temporary_input_dir / 'input.wav'
-        command = [
-            'ffmpeg',
-            '-v',
-            'error',
-            '-nostdin',
-            '-y',
-            '-i',
-            str(source_path),
-            '-map',
-            '0:a:0',
-            '-vn',
-        ]
-        if source_info is None or source_info.channels > 2:
-            # FFmpeg の標準ダウンミックスで、多チャンネル入力をモデルが扱うステレオへそろえる
-            command.extend(['-ac', '2'])
-        command.extend(['-c:a', 'pcm_f32le', str(converted_path)])
         try:
-            subprocess.run(command, capture_output=True, check=True)
-        except (OSError, subprocess.CalledProcessError) as exception:
+            if source_info is not None and source_info.channels <= 2:
+                from voisolate.audio import AudioSource
+
+                with (
+                    AudioSource(source_path) as source,
+                    sf.SoundFile(
+                        converted_path,
+                        mode='w',
+                        samplerate=source.sample_rate,
+                        channels=source.channels,
+                        format='WAV',
+                        subtype='FLOAT',
+                    ) as target,
+                ):
+                    for first in range(0, source.frames, source.sample_rate * 30):
+                        target.write(source.read(first, min(source.frames, first + source.sample_rate * 30)))
+            else:
+                # チャンネル配置を解釈できる PyAV に、多チャンネルの標準ステレオ化も任せる
+                with av.open(str(source_path), mode='r') as container:
+                    stream = container.streams.audio[0]
+                    sample_rate = stream.codec_context.sample_rate
+                    if sample_rate is None:
+                        raise ValueError('Audio does not provide a sample rate.')
+                    resampler = av.AudioResampler(format='fltp', layout='stereo', rate=sample_rate)
+                    with sf.SoundFile(
+                        converted_path,
+                        mode='w',
+                        samplerate=sample_rate,
+                        channels=2,
+                        format='WAV',
+                        subtype='FLOAT',
+                    ) as target:
+                        for decoded in container.decode(stream):
+                            for frame in resampler.resample(decoded):
+                                target.write(np.asarray(frame.to_ndarray().T, dtype=np.float32))
+                        for frame in resampler.resample(None):
+                            target.write(np.asarray(frame.to_ndarray().T, dtype=np.float32))
+        except (OSError, ValueError, av.FFmpegError, sf.LibsndfileError) as exception:
             raise RuntimeError(f'Failed to prepare audio input: {source_path}') from exception
         return converted_path
 

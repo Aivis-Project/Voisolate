@@ -11,7 +11,7 @@ The Japanese version of this document is [Readme.md](Readme.md).
 
 ## Installation
 
-Voisolate requires Python 3.13 or 3.14 and FFmpeg on your PATH.  
+Voisolate requires Python 3.13 or 3.14. Audio decoding uses the FFmpeg libraries bundled with PyAV, so an external `ffmpeg` command is not required.  
 To run from the repository:
 
 ```bash

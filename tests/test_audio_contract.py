@@ -2,13 +2,13 @@
 
 import errno
 import shutil
-import subprocess
 import threading
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import av
 import numpy as np
 import pytest
 import soundfile as sf
@@ -221,14 +221,22 @@ def test_separator_keeps_legacy_callback_and_reports_saved_outputs(tmp_path: Pat
 def test_separator_decodes_m4a_again_when_building_instrumental(tmp_path: Path) -> None:
     """元入力が libsndfile 非対応でも、両ステムの保存まで共通のデコーダーで処理する。"""
 
-    wav_path = tmp_path / 'input.wav'
     source = tmp_path / 'input.m4a'
     audio = np.linspace(-0.25, 0.25, 44100, dtype=np.float32)[:, None]
-    sf.write(wav_path, audio, 44100, subtype='FLOAT')
-    subprocess.run(
-        ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(wav_path), '-c:a', 'aac', str(source)],
-        check=True,
-    )
+    with av.open(str(source), mode='w') as container:
+        stream = container.add_stream('aac', rate=44100)
+        stream.layout = 'mono'
+        frame = av.AudioFrame.from_ndarray(audio.T, format='fltp', layout='mono')
+        frame.sample_rate = 44100
+        for packet in stream.encode(frame):
+            container.mux(packet)
+        for packet in stream.encode(None):
+            container.mux(packet)
+
+    with AudioSource(source) as decoded:
+        baseline = decoded.read(0, decoded.frames)
+        for start in (32000, 7000, 21000):
+            np.testing.assert_array_equal(decoded.read(start, start + 4096), baseline[start : start + 4096])
 
     def copy_decoded_audio(input_path: Path, output_path: Path) -> None:
         with AudioSource(input_path) as decoded:

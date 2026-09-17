@@ -3,18 +3,20 @@
 import errno
 import os
 import shutil
-import subprocess
 from collections.abc import Callable, Sequence
 from copy import copy
 from dataclasses import dataclass
+from fractions import Fraction
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
 from types import TracebackType
 from typing import Self
 
+import av
 import numpy as np
 import soundfile as sf
 import soxr
+from av.audio.stream import AudioStream
+from av.container import InputContainer
 from numpy.typing import NDArray
 
 
@@ -71,7 +73,7 @@ class AudioOutput:
 
 class AudioSource:
     """
-    ファイルと NumPy 波形に、区間読み出しと一時デコードの処理を提供する。
+    ファイルと NumPy 波形に、サンプル番号での区間読み出しを提供する。
     """
 
     def __init__(
@@ -87,15 +89,18 @@ class AudioSource:
         Args:
             source (str | Path | Audio | ReferenceTracks): 音声ファイル、float32 波形、または時刻がそろった複数の参照音声
             sample_rate (int | None): NumPy 波形のサンプルレート (ファイルでは指定不要)
-            on_decode (Callable[[int], None] | None): FFmpeg がデコードした音声の長さをマイクロ秒で受け取る通知先
+            on_decode (Callable[[int], None] | None): PyAV がデコードした音声の長さをマイクロ秒で受け取る通知先
         """
 
         # 配列は呼び出し元が所有し、区間読み出し時にコピーして変更から保護する
         self._array: Audio | None = None
         # ファイルのハンドルは read() のシーク位置を保持し、close() で閉じる
         self._file: sf.SoundFile | None = None
-        # libsndfile で読めない形式だけ、一時 WAV の寿命をこのインスタンスで管理する
-        self._temporary: TemporaryDirectory[str] | None = None
+        # libsndfile で読めない形式は、PyAV のコンテナを開いたまま必要な区間だけデコードする
+        self._container: InputContainer | None = None
+        self._stream: AudioStream | None = None
+        self._stream_start = 0
+        self._on_decode = on_decode
         # ファイル由来の結果に、呼び出し元が指定した参照の所在を付ける
         self.path: Path | None = None
         # 複数トラックを指定したときは、read() で必要な区間だけ読み、close() でまとめて閉じる
@@ -137,60 +142,31 @@ class AudioSource:
             try:
                 self._file = sf.SoundFile(self.path)
             except sf.LibsndfileError:
-                # FFmpeg にはデコードだけを任せ、レートとチャンネル数は元のまま保つ
-                self._temporary = TemporaryDirectory(prefix='voisolate-decode-')
-                decoded_path = Path(self._temporary.name) / 'decoded.wav'
                 try:
-                    command = [
-                        'ffmpeg',
-                        '-v',
-                        'error',
-                        '-nostdin',
-                        '-nostats',
-                        '-progress',
-                        'pipe:1',
-                        '-i',
-                        str(self.path),
-                        '-map',
-                        '0:a:0',
-                        '-vn',
-                        '-c:a',
-                        'pcm_f32le',
-                        str(decoded_path),
-                    ]
-                    # FFmpeg の出力時刻を読み、長いデコードでも処理済みの音声長を通知する
-                    ## エラー出力は別のファイルへ受け、進捗の読み取り中もデコーダーが書き込めるようにする
-                    with (
-                        TemporaryFile(mode='w+t') as errors,
-                        subprocess.Popen(
-                            command,
-                            stdout=subprocess.PIPE,
-                            stderr=errors,
-                            text=True,
-                        ) as process,
-                    ):
-                        assert process.stdout is not None
-                        try:
-                            for line in process.stdout:
-                                key, _, value = line.strip().partition('=')
-                                if key == 'out_time_us' and value.lstrip('-').isdigit() and on_decode is not None:
-                                    on_decode(max(0, int(value)))
-                            if process.wait() != 0:
-                                errors.seek(0)
-                                raise subprocess.CalledProcessError(process.returncode, command, stderr=errors.read())
-                        except BaseException:
-                            # 中断時は、この読み出しのために起動したデコーダーを終了して一時音声を回収する
-                            process.kill()
-                            process.wait()
-                            raise
-                    self._file = sf.SoundFile(decoded_path)
+                    self._container = av.open(str(self.path), mode='r')
+                    container = self._container
+                    self._stream = container.streams.audio[0]
                 except BaseException:
-                    self._temporary.cleanup()
-                    self._temporary = None
+                    if self._container is not None:
+                        self._container.close()
+                        self._container = None
                     raise
-            self.sample_rate = self._file.samplerate
-            self.frames = self._file.frames
-            self.channels = self._file.channels
+            if self._file is not None:
+                self.sample_rate = self._file.samplerate
+                self.frames = self._file.frames
+                self.channels = self._file.channels
+            else:
+                assert self._stream is not None
+                codec = self._stream.codec_context
+                duration = self._stream.duration
+                time_base = self._stream.time_base
+                if codec.sample_rate is None or duration is None or time_base is None:
+                    self.close()
+                    raise ValueError('Audio must provide a sample rate, duration, and time base.')
+                self.sample_rate = codec.sample_rate
+                self.frames = round(duration * time_base * self.sample_rate)
+                self.channels = codec.channels
+                self._stream_start = self._stream.start_time or 0
             if self.frames == 0 or self.sample_rate < 8000:
                 self.close()
                 raise ValueError('Audio must be nonempty and have a sample rate of at least 8000 Hz.')
@@ -212,7 +188,7 @@ class AudioSource:
         traceback: TracebackType | None,
     ) -> None:
         """
-        with 文を抜けるときにファイルと一時波形を閉じる。
+        with 文を抜けるときに音声ファイルを閉じる。
 
         Args:
             exception_type (type[BaseException] | None): 発生した例外の型
@@ -224,7 +200,7 @@ class AudioSource:
 
     def close(self) -> None:
         """
-        開いているファイルと、このソースが作った一時波形を解放する。
+        開いている音声ファイルを解放する。
         """
 
         for track in self._tracks:
@@ -233,15 +209,16 @@ class AudioSource:
         if self._file is not None:
             self._file.close()
             self._file = None
-        if self._temporary is not None:
-            self._temporary.cleanup()
-            self._temporary = None
+        if self._container is not None:
+            self._container.close()
+            self._container = None
+            self._stream = None
 
     def reopen(self) -> Self:
         """
         同じ波形を独立した読み出し位置で参照する。
 
-        一時デコードと配列は元インスタンスが所有し、返した読み出し元を閉じるまで保持してください。
+        NumPy 配列は元インスタンスと共有し、ファイルは独立して開き直します。
 
         Returns:
             Self: シーク位置を共有しない読み出し元
@@ -250,11 +227,16 @@ class AudioSource:
         reader = copy(self)
         reader._file = None
         reader._tracks = []
-        reader._temporary = None
-        # デコード済み WAV も開き直し、並列処理ごとの再デコードを省く
+        reader._container = None
+        reader._stream = None
+        # ファイル由来の読み出し位置を、並列処理ごとに独立させる
         try:
             if self._file is not None:
                 reader._file = sf.SoundFile(self._file.name)
+            elif self._container is not None and self.path is not None:
+                reader._container = av.open(str(self.path), mode='r')
+                container = reader._container
+                reader._stream = container.streams.audio[0]
             for track in self._tracks:
                 reader._tracks.append(track.reopen())
         except BaseException:
@@ -299,11 +281,81 @@ class AudioSource:
                 self._file.seek(0)
             self._file.seek(source_start)
             chunk = self._file.read(source_stop - source_start, dtype='float32', always_2d=True)
+        elif self._container is not None and self._stream is not None:
+            chunk = self._read_av(source_start, source_stop)
         else:
             raise ValueError('The audio source is closed.')
         if not np.all(np.isfinite(chunk)):
             raise ValueError('Audio contains nonfinite samples.')
         output[source_start - start : source_stop - start] = chunk
+        return output
+
+    def _read_av(self, start: int, stop: int) -> Audio:
+        """
+        PyAV のタイムスタンプをサンプル位置に変え、指定区間だけを読む。
+        """
+
+        block_frames = self.sample_rate * 10
+        output = np.zeros((stop - start, self.channels), dtype=np.float32)
+        first = start
+        while first < stop:
+            block_start = first // block_frames * block_frames
+            block_stop = min(stop, block_start + block_frames)
+            output[first - start : block_stop - start] = self._read_av_block(first, block_stop, block_start)
+            first = block_stop
+        return output
+
+    def _read_av_block(self, start: int, stop: int, block_start: int) -> Audio:
+        """
+        固定した区画の開始位置からデコードし、重なる読み出しで同じサンプルを返す。
+        """
+
+        assert self._container is not None and self._stream is not None
+        assert self.path is not None
+        # 同じ AAC デコーダーを再シークすると内部状態が残り、波形に百万分の一程度の差が生じる実装がある
+        ## コンテナのメタデータは保持しつつ、区間読み出しごとにデコーダーを開き直して読み出し結果を安定させる
+        self._container.close()
+        self._container = av.open(str(self.path), mode='r')
+        self._stream = self._container.streams.audio[0]
+        stream = self._stream
+        stream.codec_context.thread_count = 1
+        if stream.time_base is None:
+            raise ValueError('Audio stream does not provide a time base.')
+        # AAC の疑似乱数で復元するノイズ成分は、シーク位置が異なると同じ時刻でも波形が変わる
+        ## 10秒ごとの固定位置から読み、呼び出し側の区間分割に左右されないサンプル列を作る
+        seek_sample = 0 if block_start < self.sample_rate * 2 else block_start - self.sample_rate * 2
+        seek_offset = round(Fraction(seek_sample, self.sample_rate) / stream.time_base)
+        self._container.seek(self._stream_start + seek_offset, stream=stream, backward=True, any_frame=False)
+        stream.codec_context.flush_buffers()
+        resampler: av.AudioResampler | None = None
+        output = np.zeros((stop - start, self.channels), dtype=np.float32)
+        for decoded in self._container.decode(stream):
+            if decoded.format.name == 'fltp' and decoded.sample_rate == self.sample_rate:
+                frames = (decoded,)
+            else:
+                if resampler is None:
+                    resampler = av.AudioResampler(
+                        format='fltp', layout=stream.codec_context.layout, rate=self.sample_rate
+                    )
+                frames = tuple(resampler.resample(decoded))
+            for frame in frames:
+                if frame.pts is None:
+                    raise ValueError('Decoded audio does not provide sample timestamps.')
+                if frame.time_base is None:
+                    raise ValueError('Decoded audio does not provide a time base.')
+                frame_start = round((frame.pts - self._stream_start) * frame.time_base * self.sample_rate)
+                frame_stop = frame_start + frame.samples
+                if frame_stop <= start:
+                    continue
+                if frame_start >= stop:
+                    return output
+                source_first = max(0, start - frame_start)
+                source_stop = min(frame.samples, stop - frame_start)
+                target_first = max(0, frame_start - start)
+                samples = frame.to_ndarray().T
+                output[target_first : target_first + source_stop - source_first] = samples[source_first:source_stop]
+                if self._on_decode is not None:
+                    self._on_decode(round(min(frame_stop, stop) * 1_000_000 / self.sample_rate))
         return output
 
     def read_resampled(self, start_seconds: float, frames: int, sample_rate: int) -> Audio:
