@@ -57,7 +57,9 @@ def combine_min_fft(
         frames = max(first.frames, second.frames)
         channels = first.channels
         half = FFT_LENGTH // 2
-        total_blocks = 1 + frames // HOP_LENGTH
+        # Ensembler (librosa) は末尾のフレームを 1 + frames // hop で打ち切るため、最後の半窓は1枚の窓の裾だけで再構成される
+        ## 選択で変わったスペクトルはその裾で割ると数倍に跳ねるので、末尾を無音で覆うフレームを1つ足して2枚の窓で再構成する
+        total_blocks = 2 + frames // HOP_LENGTH
         window = np.asarray(get_window('hann', FFT_LENGTH, fftbins=True), dtype=np.float64)
         synthesis_window = window.astype(np.float32)
         window_square = synthesis_window * synthesis_window

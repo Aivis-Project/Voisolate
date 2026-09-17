@@ -1054,7 +1054,10 @@ def test_streamed_min_fft_matches_audio_separator(tmp_path: Path, frames: int) -
     combined, _ = sf.read(tmp_path / 'vocals.wav', dtype='float32')
     assert rate == 44100
     assert combined.shape == expected.shape
-    np.testing.assert_allclose(combined, expected, atol=1e-5)
+    # 最後の半窓は Ensembler が1枚の窓の裾だけで再構成して跳ねる区間なので、その手前までを比較する
+    settled = frames // 1024 * 1024
+    np.testing.assert_allclose(combined[:settled], expected[:settled], atol=1e-5)
+    assert float(np.abs(combined[settled:]).max(initial=0.0)) <= 1.2 * float(np.abs(np.stack([first, second])).max())
     assert updates[-1].status == 'completed' and updates[-1].completed == updates[-1].total
 
 
@@ -1193,3 +1196,19 @@ def test_instrumental_is_original_minus_vocals(tmp_path: Path) -> None:
     resampled = soxr.resample(audio, 48000, 44100)
     assert instrumental.shape == vocals.shape == resampled.shape
     np.testing.assert_allclose(instrumental, resampled - vocals, atol=2e-7)
+
+
+def test_streamed_min_fft_does_not_spike_at_the_tail(tmp_path: Path) -> None:
+    """音で終わる入力でも、合成の末尾のピークが入力の範囲を超えて跳ねない。"""
+
+    rate = 44100
+    t = np.arange(rate * 3) / rate
+    tone = np.asarray(0.8 * np.sin(2 * np.pi * 440 * t), dtype=np.float32)[:, None]
+    first = np.repeat(tone, 2, axis=1)
+    second = np.repeat(tone * np.float32(0.9), 2, axis=1)
+    sf.write(tmp_path / 'first.wav', first, rate, subtype='FLOAT')
+    sf.write(tmp_path / 'second.wav', second, rate, subtype='FLOAT')
+    combine_min_fft(tmp_path / 'first.wav', tmp_path / 'second.wav', tmp_path / 'vocals.wav')
+    combined, _ = sf.read(tmp_path / 'vocals.wav', dtype='float32')
+    assert combined.shape == first.shape
+    assert float(np.abs(combined).max()) <= 0.8 * 1.05
