@@ -91,6 +91,7 @@ class CLIProgress:
         self.updates: dict[ProgressStage, ProgressUpdate] = {}
         self.details: dict[ProgressStage, ProgressUpdate] = {}
         self.logged: dict[ProgressStage, tuple[str, float, float]] = {}
+        self.input_detail = ''
         self.outcome: str | None = None
         self.live = Live(console=console, get_renderable=self.render, refresh_per_second=8, transient=True)
         # 実行条件は画面更新の外へ出し、端末の履歴にも残す
@@ -117,6 +118,7 @@ class CLIProgress:
         self.updates.clear()
         self.details.clear()
         self.logged.clear()
+        self.input_detail = ''
         self.outcome = None
         self.started = time.monotonic()
         console.print(Rule(Text(f'File {index} of {self.files}: {path.name}'), style='cyan'))
@@ -142,6 +144,8 @@ class CLIProgress:
             if update.status == 'completed' and update.total is None and previous is not None:
                 update = replace(update, completed=previous.completed, total=previous.total, unit=previous.unit)
             self.updates[update.stage] = update
+            if update.stage == 'decode' and update.status == 'completed':
+                self.input_detail = update.detail
             if update.detail or update.status != 'running':
                 self.details.pop(update.stage, None)
         # 保存完了の通知は完成ファイルの配置後に届くため、その時点で保存先を案内する
@@ -239,9 +243,9 @@ class CLIProgress:
 
         # 主工程の下に、候補数やチャンク数など、現在の処理を説明する数値を出す
         detail_table = Table.grid(expand=True, padding=(0, 1))
+        detail_table.add_column(ratio=1, no_wrap=True, overflow='ellipsis')
+        detail_table.add_column(width=7, justify='right')
         if active_detail is not None:
-            detail_table.add_column(ratio=1)
-            detail_table.add_column(width=7, justify='right')
             detail = active_detail
             description = detail.step or detail.detail
             percent = ''
@@ -250,15 +254,27 @@ class CLIProgress:
                 percent = f'{min(100.0 if detail.status == "completed" else 99.9, detail.completed / detail.total * 100):.1f}%'
             elif detail.unit == 'microseconds':
                 description += f': {detail.completed / 1_000_000:.2f}s decoded'
-            detail_table.add_row(Text(f'       {description}', style='cyan'), Text(percent))
-            if detail.step and detail.detail:
-                detail_table.add_row(Text(f'       {detail.detail}', style='dim'), Text(''))
-        # 入力の形式と実測した経過時間を示す
-        decoded = self.updates.get('decode')
-        input_info = (
-            Text(f'Input: {decoded.detail}', style='dim')
-            if decoded is not None and decoded.status == 'completed'
-            else Text('')
+            detail_table.add_row(
+                Text(f'       {description}', style='cyan', no_wrap=True, overflow='ellipsis'), Text(percent)
+            )
+            detail_table.add_row(
+                Text(
+                    f'       {detail.detail}' if detail.step and detail.detail else '',
+                    style='dim',
+                    no_wrap=True,
+                    overflow='ellipsis',
+                ),
+                Text(''),
+            )
+        else:
+            detail_table.add_row(Text(''), Text(''))
+            detail_table.add_row(Text(''), Text(''))
+        # 入力情報と工程内の補足を固定した行へ置き、更新で描画領域の高さが変わらないようにする
+        input_info = Text(
+            f'Input: {self.input_detail}' if self.input_detail else 'Input:',
+            style='dim',
+            no_wrap=True,
+            overflow='ellipsis',
         )
         elapsed = int(time.monotonic() - self.started)
         summary = Text(
@@ -433,9 +449,7 @@ def main(
                     failures.append((input_path, str(exception)))
                     progress.finish_file('failed')
                 except KeyboardInterrupt:
-                    progress.outcome = 'cancelled'
-                    if console.is_terminal:
-                        console.print(progress.render())
+                    progress.finish_file('cancelled')
                     raise
     console.print(Rule('Processing finished', style='cyan'))
     console.print(f'Completed: {succeeded}, skipped: {skipped}, failed: {len(failures)}')

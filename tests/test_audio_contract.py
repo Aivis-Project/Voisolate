@@ -166,9 +166,21 @@ def test_cli_status_does_not_round_up_or_restart_completed_stages(width: int) ->
     terminal = Console(file=stream, width=width, color_system=None, force_terminal=True)
     with patch('voisolate.__main__.console', terminal):
         progress = CLIProgress(SeparationMode.Ensemble, Stem.Both, 1, 1)
-        progress.update(ProgressUpdate('decode', status='completed'))
+        heights = [len(terminal.render_lines(progress.render(), terminal.options))]
+        progress.update(ProgressUpdate('decode', detail='44,100 Hz · 2 channels · 180.00s', status='completed'))
+        heights.append(len(terminal.render_lines(progress.render(), terminal.options)))
         progress.update(ProgressUpdate('decode', step='Decode input'))
-        progress.update(ProgressUpdate('search', 9999, 10000, 'windows'))
+        progress.update(
+            ProgressUpdate(
+                'search',
+                9999,
+                10000,
+                'windows',
+                'Verify candidates',
+                detail='A deliberately long detail that must remain on one terminal row',
+            )
+        )
+        heights.append(len(terminal.render_lines(progress.render(), terminal.options)))
         terminal.print(progress.render())
         progress.finish_file('failed')
     rendered = stream.getvalue()
@@ -176,6 +188,8 @@ def test_cli_status_does_not_round_up_or_restart_completed_stages(width: int) ->
     assert '99.9%' in rendered
     assert '100.0%  9,999' not in rendered
     assert progress.updates['decode'].status == 'completed'
+    assert progress.input_detail == '44,100 Hz · 2 channels · 180.00s'
+    assert len(set(heights)) == 1
     assert 'Elapsed:' in rendered
     assert max(len(line) for line in rendered.splitlines()) <= width
 
