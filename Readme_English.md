@@ -194,6 +194,9 @@ with Separator(references=['music.wav'], on_progress_detail=report) as separator
 The CLI uses the same updates to display stage percentages and counts, including for a single input file.  
 Overall progress counts completed files, and the time display shows actual elapsed time.
 
+The library never writes to stdout or stderr on its own.  
+Progress goes to the callbacks above, and log records go to the `voisolate` and `audio_separator` loggers, so whether and where they appear is up to the application's `logging` configuration (nothing is shown by default).
+
 Use `separate()` for NumPy arrays.  
 Pass float32 audio, one-dimensional for mono or `(samples, channels)` for multichannel.  
 The result keeps float32 precision and exposes the waveforms as `vocals` and `instrumental`.

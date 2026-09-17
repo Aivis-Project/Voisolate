@@ -169,7 +169,11 @@ print(result.output_path, result.sample_rate, result.frames)
 
 同じ方式で複数の入力を処理する場合は `Separator` を共有します。  
 両方のモデルを保持したまま次の入力へ進み、`with` 文を抜けるとモデルと一時ファイルを解放します。  
-`on_progress` に関数を渡すと、工程名と入力名を受け取れます。
+`on_progress` に関数を渡すと、工程名と入力名を受け取れます。  
+`on_progress_detail` に関数を渡すと、工程ごとの完了数と総数 (`ProgressUpdate`) を受け取れます。CLI の進捗表示もこの通知だけで組み立てています。
+
+ライブラリは標準出力と標準エラーへ直接書きません。  
+進捗は上記のコールバックへ、ログは `voisolate` と `audio_separator` のロガーへ流すので、表示するかどうかと出力先は利用側の `logging` 設定で決められます (既定では何も表示しません)。
 
 ```python
 from voisolate import Separator

@@ -1,5 +1,6 @@
 """Voisolate のコマンドラインインターフェース。"""
 
+import logging
 import time
 from collections.abc import Iterable
 from contextlib import nullcontext
@@ -28,6 +29,30 @@ app = typer.Typer(
     ),
 )
 console = Console()
+
+
+class _ConsoleLogHandler(logging.Handler):
+    """ライブラリのログを進捗表示を崩さずに出す。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        console.print(f'{record.levelname}: {record.getMessage()}', markup=False, highlight=False)
+
+
+def _configure_logging() -> None:
+    """
+    ライブラリ、audio-separator、Hugging Face Hub のログのうち ERROR 以上だけを表示し、モデル取得の進捗バーを止める。
+
+    audio-separator の WARNING (「Using soundfile for writing」など) や Hub の認証なしの注意は動作に影響しないので表示しない。
+    """
+
+    handler = _ConsoleLogHandler(level=logging.ERROR)
+    for name in ('voisolate', 'audio_separator', 'huggingface_hub'):
+        logger = logging.getLogger(name)
+        if not any(isinstance(existing, _ConsoleLogHandler) for existing in logger.handlers):
+            logger.addHandler(handler)
+    from huggingface_hub.utils import disable_progress_bars
+
+    disable_progress_bars()
 
 MEDIA_EXTENSIONS = {
     '.wav', '.wave', '.flac', '.mp3', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.aif', '.aiff', '.wma',
@@ -423,6 +448,7 @@ def main(
     failures: list[tuple[Path, str]] = []
     skipped = 0
     succeeded = 0
+    _configure_logging()
     progress = CLIProgress(mode, stem, len(reference_paths), len(inputs))
 
     with progress.live if console.is_terminal else nullcontext():

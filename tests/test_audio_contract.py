@@ -1296,3 +1296,20 @@ def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
             result = separator.separate_file(input_path)
     assert result.output_path is not None and result.output_path.exists()
     assert work.exists() is False
+
+
+def test_library_does_not_write_logs_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    """ライブラリは標準エラーへ直接ログを書かず、voisolate と audio_separator のロガーへ流すだけにする。"""
+
+    import logging
+
+    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
+
+    assert any(isinstance(handler, logging.NullHandler) for handler in logging.getLogger('voisolate').handlers)
+    separator_class = _load_separator_class()
+    separator_class(log_level=logging.WARNING, output_dir=str(Path.cwd()))
+    logger = logging.getLogger('audio_separator.separator')
+    assert not any(isinstance(handler, logging.StreamHandler) for handler in logger.handlers)
+    logger.warning('Using soundfile for writing.')
+    assert capsys.readouterr().err == ''
+

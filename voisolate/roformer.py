@@ -309,6 +309,10 @@ class RoformerSeparator:
         report_progress(on_progress_detail, ProgressUpdate(mode, detail='Prepare model files'))
         self._prepare_local_model_files()
         separator_class = _load_separator_class()
+        # audio-separator は自分のロガーにハンドラがなければ標準エラーへの出力を付けるので、先に空のハンドラを置いて防ぐ
+        ## ログは audio_separator ロガーへ流れるだけになり、表示するかどうかは利用側が決める
+        if not logging.getLogger('audio_separator').hasHandlers():
+            logging.getLogger('audio_separator').addHandler(logging.NullHandler())
         # モデルのサンプルレートと音量補正をそろえ、後段では同じ振幅のまま保存する
         separator = separator_class(
             model_file_dir=str(MODEL_FILE_DIR),
@@ -319,7 +323,7 @@ class RoformerSeparator:
             output_single_stem=self._config.output_stem,
             sample_rate=OUTPUT_SAMPLE_RATE,
             use_soundfile=True,
-            # 工程ごとの INFO ログは Rich の進捗表示を崩すため、警告以上だけを通す
+            # 工程ごとの INFO ログは量が多いので、警告以上だけを audio_separator ロガーへ流す
             log_level=logging.WARNING,
         )
         report_progress(on_progress_detail, ProgressUpdate(mode, detail='Load model'))
