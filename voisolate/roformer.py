@@ -111,6 +111,35 @@ def _resample_file(source_path: Path, target_path: Path, sample_rate: int) -> No
             target.write(np.asarray(resampler.resample_chunk(chunk, last=remaining <= 0), dtype=np.float32))
 
 
+def _count_chunks(length: int, chunk_size: int, step: int) -> int:
+    """
+    audio-separator の Roformer 推論が並べるチャンク数を、同じ規則で数える。
+
+    チャンクは間隔ごとに置き、残りがチャンク1つに満たなくなった時点で末尾に合わせた1つを足して終わる
+    (audio-separator 0.47 の非公開の配置関数と同じ規則で、古い版にはその関数がないため自前で数える)。
+
+    Args:
+        length (int): 推論する音声のサンプル数
+        chunk_size (int): 1チャンクのサンプル数
+        step (int): チャンクの開始位置の間隔
+
+    Returns:
+        int: 推論で処理するチャンク数
+    """
+
+    count = 0
+    last_start = -1
+    for offset in range(0, length, step):
+        if offset + chunk_size >= length:
+            tail_start = max(length - chunk_size, 0)
+            if last_start != tail_start:
+                count += 1
+            break
+        count += 1
+        last_start = offset
+    return count
+
+
 def _copy_range(source_path: Path, target_path: Path, start: int, stop: int) -> None:
     """
     音声ファイルの指定区間を、同じ形式の float32 WAV へ区間ごとに書き出す。
@@ -393,7 +422,7 @@ class RoformerSeparator:
         boundaries = [round(index * frames / segment_count / step) * step for index in range(segment_count)]
         boundaries.append(frames)
         segments = [(max(0, start - margin), min(frames, stop + margin)) for start, stop in pairwise(boundaries)]
-        chunk_counts = [len(model._roformer_chunk_starts(stop - start, chunk_size, step)) for start, stop in segments]  # pyright: ignore[reportPrivateUsage]
+        chunk_counts = [_count_chunks(stop - start, chunk_size, step) for start, stop in segments]
         total_chunks = sum(chunk_counts)
         merged_path = self.output_dir / f'{output_name}-merged.wav'
         segment_path = temporary_input_dir / 'segment.wav'

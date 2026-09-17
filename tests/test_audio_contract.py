@@ -1214,26 +1214,6 @@ def test_streamed_min_fft_does_not_spike_at_the_tail(tmp_path: Path) -> None:
     assert float(np.abs(combined).max()) <= 0.8 * 1.05
 
 
-def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> None:
-    """subtract で参照が一致せずスキップしたとき、再開用の作業フォルダを残さない。"""
-
-    input_path = tmp_path / 'recording.wav'
-    reference_path = tmp_path / 'reference.wav'
-    sf.write(input_path, np.linspace(-0.25, 0.25, 44100, dtype=np.float32), 44100, subtype='FLOAT')
-    sf.write(reference_path, np.zeros(44100, dtype=np.float32), 44100, subtype='FLOAT')
-
-    def cancel_file(source: Path, target: Path) -> SimpleNamespace:
-        shutil.copyfile(source, target)
-        return SimpleNamespace(regions=[])
-
-    with patch('voisolate.separator.Canceller') as canceller:
-        canceller.return_value.cancel_file.side_effect = cancel_file
-        with Separator(mode='subtract', references=[reference_path]) as separator:
-            with pytest.raises(ValueError, match='No reference matched'):
-                separator.separate_file(input_path)
-    assert work_directory_for(input_path, 'subtract').exists() is False
-
-
 def test_separate_array_matches_input_format_for_both_stems(tmp_path: Path) -> None:
     """separate() で入力形式へ戻す指定をしたとき、声とインストの配列が同じ形式で返る。"""
 
@@ -1254,3 +1234,38 @@ def test_separate_array_matches_input_format_for_both_stems(tmp_path: Path) -> N
     assert result.vocals is not None and result.instrumental is not None
     assert result.vocals.shape == result.instrumental.shape == audio.shape
     np.testing.assert_allclose(result.vocals + result.instrumental, audio, atol=1e-6)
+
+
+def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> None:
+    """subtract で参照が一致せずスキップしたとき、再開用の作業フォルダを残さない。"""
+
+    input_path = tmp_path / 'recording.wav'
+    reference_path = tmp_path / 'reference.wav'
+    sf.write(input_path, np.linspace(-0.25, 0.25, 44100, dtype=np.float32), 44100, subtype='FLOAT')
+    sf.write(reference_path, np.zeros(44100, dtype=np.float32), 44100, subtype='FLOAT')
+
+    def cancel_file(source: Path, target: Path) -> SimpleNamespace:
+        shutil.copyfile(source, target)
+        return SimpleNamespace(regions=[])
+
+    with patch('voisolate.separator.Canceller') as canceller:
+        canceller.return_value.cancel_file.side_effect = cancel_file
+        with Separator(mode='subtract', references=[reference_path]) as separator:
+            with pytest.raises(ValueError, match='No reference matched'):
+                separator.separate_file(input_path)
+    assert work_directory_for(input_path, 'subtract').exists() is False
+
+
+@pytest.mark.parametrize('length', [0, 1, 352799, 352800, 352801, 529200, 1_000_000, 2_646_000, 2_646_001])
+def test_chunk_count_matches_audio_separator_schedule(length: int) -> None:
+    """自前のチャンク数が、audio-separator の配置関数と同じ数になる。"""
+
+    from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
+
+    from voisolate.roformer import _count_chunks
+
+    schedule = getattr(MDXCSeparator, '_roformer_chunk_starts', None)
+    if schedule is None:
+        pytest.skip('audio-separator does not expose the chunk schedule')
+    for chunk_size, step in ((529200, 264600), (352800, 176400)):
+        assert _count_chunks(length, chunk_size, step) == len(schedule(length, chunk_size, step))
