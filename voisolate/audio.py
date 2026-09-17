@@ -100,6 +100,7 @@ class AudioSource:
         self._container: InputContainer | None = None
         self._stream: AudioStream | None = None
         self._stream_start = 0
+        self._av_block_cache: tuple[int, Audio] | None = None
         self._on_decode = on_decode
         # ファイル由来の結果に、呼び出し元が指定した参照の所在を付ける
         self.path: Path | None = None
@@ -213,6 +214,7 @@ class AudioSource:
             self._container.close()
             self._container = None
             self._stream = None
+        self._av_block_cache = None
 
     def reopen(self) -> Self:
         """
@@ -229,6 +231,7 @@ class AudioSource:
         reader._tracks = []
         reader._container = None
         reader._stream = None
+        reader._av_block_cache = None
         # ファイル由来の読み出し位置を、並列処理ごとに独立させる
         try:
             if self._file is not None:
@@ -301,11 +304,16 @@ class AudioSource:
         while first < stop:
             block_start = first // block_frames * block_frames
             block_stop = min(stop, block_start + block_frames)
-            output[first - start : block_stop - start] = self._read_av_block(first, block_stop, block_start)
+            cached = self._av_block_cache
+            if cached is None or cached[0] != block_start:
+                decoded_stop = min(self.frames, block_start + block_frames)
+                cached = (block_start, self._read_av_block(block_start, decoded_stop, stop))
+                self._av_block_cache = cached
+            output[first - start : block_stop - start] = cached[1][first - block_start : block_stop - block_start]
             first = block_stop
         return output
 
-    def _read_av_block(self, start: int, stop: int, block_start: int) -> Audio:
+    def _read_av_block(self, start: int, stop: int, progress_stop: int) -> Audio:
         """
         固定した区画の開始位置からデコードし、重なる読み出しで同じサンプルを返す。
         """
@@ -323,7 +331,7 @@ class AudioSource:
             raise ValueError('Audio stream does not provide a time base.')
         # AAC の疑似乱数で復元するノイズ成分は、シーク位置が異なると同じ時刻でも波形が変わる
         ## 10秒ごとの固定位置から読み、呼び出し側の区間分割に左右されないサンプル列を作る
-        seek_sample = 0 if block_start < self.sample_rate * 2 else block_start - self.sample_rate * 2
+        seek_sample = 0 if start < self.sample_rate * 2 else start - self.sample_rate * 2
         seek_offset = round(Fraction(seek_sample, self.sample_rate) / stream.time_base)
         self._container.seek(self._stream_start + seek_offset, stream=stream, backward=True, any_frame=False)
         stream.codec_context.flush_buffers()
@@ -354,8 +362,8 @@ class AudioSource:
                 target_first = max(0, frame_start - start)
                 samples = frame.to_ndarray().T
                 output[target_first : target_first + source_stop - source_first] = samples[source_first:source_stop]
-                if self._on_decode is not None:
-                    self._on_decode(round(min(frame_stop, stop) * 1_000_000 / self.sample_rate))
+                if self._on_decode is not None and frame_start < progress_stop:
+                    self._on_decode(round(min(frame_stop, progress_stop) * 1_000_000 / self.sample_rate))
         return output
 
     def read_resampled(self, start_seconds: float, frames: int, sample_rate: int) -> Audio:

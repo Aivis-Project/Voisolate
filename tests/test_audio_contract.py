@@ -249,10 +249,19 @@ def test_separator_decodes_m4a_again_when_building_instrumental(tmp_path: Path) 
         for packet in stream.encode(None):
             container.mux(packet)
 
-    with AudioSource(source) as decoded:
-        baseline = decoded.read(0, decoded.frames)
+    decode_progress: list[int] = []
+    with AudioSource(source, on_decode=decode_progress.append) as decoded:
+        with patch.object(decoded, '_read_av_block', wraps=decoded._read_av_block) as read_block:
+            baseline = decoded.read(0, 100)
+            np.testing.assert_array_equal(decoded.read(20, 80), baseline[20:80])
+            assert read_block.call_count == 1
+        assert max(decode_progress) <= round(100 * 1_000_000 / decoded.sample_rate)
+        with decoded.reopen() as reopened:
+            assert reopened._av_block_cache is None
+            baseline = reopened.read(0, reopened.frames)
         for start in (32000, 7000, 21000):
             np.testing.assert_array_equal(decoded.read(start, start + 4096), baseline[start : start + 4096])
+    assert decoded._av_block_cache is None
 
     def copy_decoded_audio(input_path: Path, output_path: Path) -> None:
         with AudioSource(input_path) as decoded:
