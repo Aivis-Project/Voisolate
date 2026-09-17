@@ -1350,3 +1350,17 @@ def test_inst_only_result_reports_instrumental_peak(tmp_path: Path) -> None:
     assert result.output_path == tmp_path / 'input.voisolate-separate-inst.flac'
     assert abs(result.output_peak - 0.3) < 1e-4
 
+
+@pytest.mark.parametrize('frames', [48000 * 3 + 7, 48000 * 3 + 8])
+def test_resample_file_matches_requested_length(tmp_path: Path, frames: int) -> None:
+    """48kHz の入力を 44.1kHz へ変換したファイルが、後段と同じ丸めのサンプル数になる。"""
+
+    from voisolate.roformer import _resample_file  # pyright: ignore[reportPrivateUsage]
+
+    source = tmp_path / 'in.wav'
+    sf.write(source, np.zeros((frames, 2), dtype=np.float32), 48000, subtype='FLOAT')
+    expected = round(frames * 44100 / 48000)
+    for adjust in (0, 1, -1):
+        target = tmp_path / f'out{adjust}.wav'
+        _resample_file(source, target, 44100, expected + adjust)
+        assert sf.info(target).frames == expected + adjust

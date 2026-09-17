@@ -86,14 +86,15 @@ ROFORMER_MODE_CONFIGS: dict[RoformerMode, RoformerModeConfig] = {
 }
 
 
-def _resample_file(source_path: Path, target_path: Path, sample_rate: int) -> None:
+def _resample_file(source_path: Path, target_path: Path, sample_rate: int, frames: int) -> None:
     """
-    音声ファイルを区間ごとにリサンプルし、float32 WAV へ書き出す。
+    音声ファイルを区間ごとにリサンプルし、指定のサンプル数にそろえた float32 WAV へ書き出す。
 
     Args:
         source_path (Path): 読み出す音声
         target_path (Path): 書き出す WAV
         sample_rate (int): 出力のサンプルレート
+        frames (int): 出力のサンプル数 (足りない分は無音で埋め、余る分は切り詰める)
     """
 
     import soxr
@@ -107,12 +108,19 @@ def _resample_file(source_path: Path, target_path: Path, sample_rate: int) -> No
         # librosa.load と同じ soxr の HQ 設定で、逐次処理でも一括処理と同じサンプルになる
         resampler = soxr.ResampleStream(source.samplerate, sample_rate, source.channels, dtype='float32')
         remaining = source.frames
+        written = 0
         while remaining > 0:
             chunk = source.read(min(remaining, source.samplerate * 30), dtype='float32', always_2d=True)
             if len(chunk) == 0:
                 break
             remaining -= len(chunk)
-            target.write(np.asarray(resampler.resample_chunk(chunk, last=remaining <= 0), dtype=np.float32))
+            converted = np.asarray(resampler.resample_chunk(chunk, last=remaining <= 0), dtype=np.float32)
+            converted = converted[: max(0, frames - written)]
+            target.write(converted)
+            written += len(converted)
+        # リサンプルの端数で1サンプル前後ずれた分は、後段が期待する長さに無音で合わせる
+        if written < frames:
+            target.write(np.zeros((frames - written, source.channels), dtype=np.float32))
 
 
 def _uses_mps() -> bool:
@@ -457,10 +465,10 @@ class RoformerSeparator:
         temporary_input_dir = self._temporary_input_dir or self.output_dir
         if source_info.samplerate != OUTPUT_SAMPLE_RATE:
             # 境界をチャンク間隔に合わせるため、audio-separator と同じ soxr で先に 44.1kHz へそろえる
+            ## 長さは出力の配置で使う丸めと同じ frames にそろえ、区画の境界の計算と後段の検査が同じ長さを見るようにする
             resampled_path = temporary_input_dir / 'resampled-input.wav'
-            _resample_file(source_path, resampled_path, OUTPUT_SAMPLE_RATE)
+            _resample_file(source_path, resampled_path, OUTPUT_SAMPLE_RATE, frames)
             source_path = resampled_path
-            frames = sf.info(source_path).frames
         model = self._active_model()
         hop_length, dimension = self._timing_config()
         chunk_size = hop_length * (dimension - 1)
