@@ -1269,3 +1269,30 @@ def test_chunk_count_matches_audio_separator_schedule(length: int) -> None:
         pytest.skip('audio-separator does not expose the chunk schedule')
     for chunk_size, step in ((529200, 264600), (352800, 176400)):
         assert _count_chunks(length, chunk_size, step) == len(schedule(length, chunk_size, step))
+
+
+def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
+    """同じ入力を別のプロセスが処理中なら、作業フォルダを共有せずにエラーで止まる。"""
+
+    from voisolate.separator import _WorkLock  # pyright: ignore[reportPrivateUsage]
+
+    input_path = tmp_path / 'recording.wav'
+    sf.write(input_path, np.linspace(-0.25, 0.25, 44100, dtype=np.float32), 44100, subtype='FLOAT')
+    work = work_directory_for(input_path, 'separate')
+    work.mkdir()
+    holder = _WorkLock(work)
+    try:
+        with patch('voisolate.separator.RoformerSeparator') as model:
+            model.return_value.separate_file.side_effect = shutil.copyfile
+            with Separator(mode='separate') as separator:
+                with pytest.raises(RuntimeError, match='Another process'):
+                    separator.separate_file(input_path)
+    finally:
+        holder.release()
+    # ロックが解放されれば同じ作業フォルダで処理でき、完了後にフォルダは消える
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        with Separator(mode='separate') as separator:
+            result = separator.separate_file(input_path)
+    assert result.output_path is not None and result.output_path.exists()
+    assert work.exists() is False

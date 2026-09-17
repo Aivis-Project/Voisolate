@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import json
 import shutil
+import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
@@ -417,6 +418,7 @@ class Separator:
 
         作業フォルダに同じ条件で完成した工程の音声が残っていれば、その工程を再実行せずに使います。
         処理が途中で失敗しても作業フォルダは残し、呼び出し元が結果を読み終えてから削除します。
+        作業フォルダは処理中だけロックし、同じ入力を別のプロセスが同時に処理しようとした場合はエラーにします。
 
         Args:
             input_path (str | Path): 処理対象の音声ファイル
@@ -479,6 +481,73 @@ class Separator:
             shutil.rmtree(work, ignore_errors=True)
             manifest = None
         work.mkdir(parents=True, exist_ok=True)
+        lock = _WorkLock(work)
+        try:
+            return self._run_stages(
+                input_path,
+                output_path,
+                work,
+                manifest_path,
+                conditions,
+                manifest,
+                input_rate,
+                input_frames,
+                input_channels,
+                selected_stem,
+                output_dir,
+                keep_intermediate,
+                should_match_input_format,
+                protected,
+                effective_overwrite,
+                started_at,
+            )
+        finally:
+            lock.release()
+
+    def _run_stages(
+        self,
+        input_path: Path,
+        output_path: Path,
+        work: Path,
+        manifest_path: Path,
+        conditions: dict[str, Any],
+        manifest: dict[str, Any] | None,
+        input_rate: int,
+        input_frames: int,
+        input_channels: int,
+        selected_stem: Stem,
+        output_dir: str | Path | None,
+        keep_intermediate: bool,
+        should_match_input_format: bool,
+        protected: tuple[Path, ...],
+        effective_overwrite: bool,
+        started_at: float,
+    ) -> tuple[SeparationResult, Path, Path]:
+        """
+        ロック済みの作業フォルダで各工程を進め、完成した FLAC を配置する。
+
+        Args:
+            input_path (Path): 処理対象の音声ファイル
+            output_path (Path): 声の FLAC の保存先
+            work (Path): ロック済みの作業フォルダ
+            manifest_path (Path): 工程を引き継ぐ条件の記録先
+            conditions (dict[str, Any]): 今回の実行の条件
+            manifest (dict[str, Any] | None): 作業フォルダに残っていた前回の条件 (一致しなければ None)
+            input_rate (int): 入力のサンプルレート
+            input_frames (int): 入力のサンプル数
+            input_channels (int): 入力のチャンネル数
+            selected_stem (Stem): 保存する音声の種類
+            output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+            keep_intermediate (bool): 各工程の音声も保存するか
+            should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
+            protected (tuple[Path, ...]): 出力で上書きしてはいけない入力と参照
+            effective_overwrite (bool): 既存の出力を置き換えるか
+            started_at (float): 処理開始時刻 (perf_counter)
+
+        Returns:
+            tuple[SeparationResult, Path, Path]: 波形を含まない処理結果、作業フォルダ、保存に使った声の WAV
+        """
+
         cancellation: CancellationResult | None = None
         reference_applied = False
         output_rate: int
@@ -929,6 +998,48 @@ def _write_instrumental_wav(
         on_progress_detail=on_progress_detail,
         subtract_path=vocals_path,
     )
+
+
+class _WorkLock:
+    """
+    作業フォルダを使う間だけ OS のファイルロックを持ち、別プロセスの同じ入力の処理と衝突しないようにする。
+
+    ロックはプロセスの終了で OS が解放するので、強制終了しても残ったロックが次の実行を妨げることはありません。
+    """
+
+    def __init__(self, work: Path) -> None:
+        self._path = work / 'lock'
+        self._file = self._path.open('a+')
+        try:
+            if sys.platform == 'win32':
+                import msvcrt
+
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._file.close()
+            raise RuntimeError(f'Another process is already processing this input (work folder: {work}).') from None
+
+    def release(self) -> None:
+        """ロックを解放する。作業フォルダの削除はこの後に行う。"""
+
+        if self._file.closed:
+            return
+        try:
+            if sys.platform == 'win32':
+                import msvcrt
+
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+        finally:
+            self._file.close()
 
 
 def _file_signature(path: Path) -> list[Any]:
