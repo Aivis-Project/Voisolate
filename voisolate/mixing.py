@@ -10,6 +10,7 @@ from scipy.ndimage import uniform_filter1d
 from scipy.optimize import OptimizeResult, minimize_scalar
 
 from voisolate.audio import Audio
+from voisolate.spectral import SpectralTransform
 
 
 class ReferenceMixing:
@@ -66,9 +67,14 @@ class ReferenceMixing:
 
         # 成分間に依存がない計算だけを並行し、加算の順番は常に周波数順へ固定する
         result = np.zeros_like(target)
-        with ThreadPoolExecutor(max_workers=min(len(target_bands), _max_workers or len(target_bands))) as executor:
-            for prediction in executor.map(fit_band, range(len(target_bands))):
-                result += prediction
+        # 窓を並列に処理しているときは、そのスレッドを使って帯域を順に計算する
+        if _max_workers == 1:
+            for index in range(len(target_bands)):
+                result += fit_band(index)
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(target_bands), _max_workers or len(target_bands))) as executor:
+                for prediction in executor.map(fit_band, range(len(target_bands))):
+                    result += prediction
         # 参照の適用範囲の外に伸びたフィルターの裾を0へ戻す
         has_reference = np.any(np.concatenate(references, axis=1) != 0, axis=1)
         result[~has_reference] = 0
@@ -115,12 +121,10 @@ class ReferenceMixing:
             Audio: この周波数成分から推定した減算波形
         """
 
-        # 時間・周波数への分割と再構成は、通常の音色補正と同じ SciPy の処理を使う
+        # 時間・周波数への分割と再構成は、通常の音色補正と同じ変換を使う
         window_length = round(sample_rate * 2048 / 48000)
         hop_length = round(sample_rate * 512 / 48000)
-        transform = signal.ShortTimeFFT.from_window(
-            'hann', sample_rate, window_length, window_length - hop_length, scale_to='magnitude'
-        )
+        transform = SpectralTransform(sample_rate, window_length, hop_length)
         reference_groups = [reference.astype(np.float64) for reference in references]
         reference = np.concatenate(reference_groups, axis=1)
         channel_boundaries = np.cumsum([0, *[group.shape[1] for group in reference_groups]])
@@ -164,6 +168,9 @@ class ReferenceMixing:
                     if is_aggressive is False:
                         response = np.fft.irfft(filters, n=window_length, axis=0)
                         filters = np.fft.rfft(response * taper[:, None, None], n=window_length, axis=0)
+                    del estimated, error, weights
+                # 音色の推定に使ったスペクトルはここまでなので、音量の推定へ進む前に解放する
+                del gain_reference, reference_transposed
 
             # 音色を反映した波形を参照ごとに作り直し、音量だけを別々に更新できる形へ戻す
             corrected = []
@@ -171,6 +178,7 @@ class ReferenceMixing:
                 group_filters = filters[:, channel_boundaries[index] : channel_boundaries[index + 1]]
                 estimated = spectrum @ group_filters
                 corrected.append(transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T)
+                del estimated
             corrected_spectrum = np.stack([transform.stft(group.T) for group in corrected], axis=-1)
             gains = np.stack(
                 [
@@ -203,6 +211,7 @@ class ReferenceMixing:
                             + covariance[:, index, index] * gains[:, index]
                         )
                         gains[:, index] = np.maximum(numerator / np.maximum(covariance[:, index, index], 1e-12), 0)
+                del error, weights
             envelopes = np.stack(
                 [
                     np.interp(np.arange(len(target)) / sample_rate, transform.t(len(target)), gains[:, index])
@@ -210,6 +219,8 @@ class ReferenceMixing:
                 ],
                 axis=-1,
             )
+            # 次の反復で大きな配列を作る前に、使い終えたスペクトルと重みの領域を再利用できるようにする
+            del corrected_spectrum, corrected_conjugate
         # 参照ごとの音色と音量を合成し、全参照の適用範囲から外れたサンプルは保持する
         result = np.sum(np.stack(corrected, axis=-1) * envelopes[:, None, :], axis=-1)
         result[np.all(reference == 0, axis=1)] = 0
@@ -237,9 +248,7 @@ class ReferenceMixing:
         # 大音量の別音がある帯域だけで配合を決めず、全帯域の残差の絶対値を足して比較する
         window_length = round(sample_rate * 2048 / 48000)
         hop_length = round(sample_rate * 512 / 48000)
-        transform = signal.ShortTimeFFT.from_window(
-            'hann', sample_rate, window_length, window_length - hop_length, scale_to='magnitude'
-        )
+        transform = SpectralTransform(sample_rate, window_length, hop_length)
         times = transform.t(len(target))
         single_error = transform.stft((target - single).T)
         multiple_error = transform.stft((target - multiple).T)

@@ -8,6 +8,7 @@ from scipy import fft, linalg, signal
 from scipy.ndimage import uniform_filter1d
 
 from voisolate.audio import Audio
+from voisolate.spectral import SpectralTransform
 
 
 @dataclass(slots=True)
@@ -77,7 +78,7 @@ class ReferenceFilter:
         if prediction_energy < target_energy * 0.15:
             return True
         hop_length = 512
-        transform = signal.ShortTimeFFT.from_window('hann', sample_rate, 2048, 2048 - hop_length, scale_to='magnitude')
+        transform = SpectralTransform(sample_rate, 2048, hop_length)
         target_spectrum = transform.stft(target.T)
         prediction_spectrum = transform.stft(prediction.T)
         times = transform.t(len(target))
@@ -319,12 +320,10 @@ class ReferenceFilter:
         """
 
         # 約43msの波形を約11msずつ進め、参照の音色と音量を同じ周波数表現で推定する
-        ## SciPy の短時間フーリエ変換に分割と再構成を任せ、ここでは参照との差を推定する係数を求める
+        ## 窓の定義と FFT は SciPy に任せ、ここでは参照との差を推定する係数を求める
         window_length = round(sample_rate * 2048 / 48000)
         hop_length = round(sample_rate * 512 / 48000)
-        transform = signal.ShortTimeFFT.from_window(
-            'hann', sample_rate, window_length, window_length - hop_length, scale_to='magnitude'
-        )
+        transform = SpectralTransform(sample_rate, window_length, hop_length)
         reference = prediction.astype(np.float64)
         reference_spectrum = transform.stft(reference.T).transpose(1, 2, 0)
         target_spectrum = transform.stft(target.T).transpose(1, 2, 0)
@@ -355,9 +354,13 @@ class ReferenceFilter:
                     # 同じ波形の左右チャンネルや無音の帯域でも、信号強度に応じた正則化で係数を確定する
                     regularization = np.maximum(np.trace(covariance, axis1=-2, axis2=-1).real * 1e-5, 1e-12)
                     filters = np.linalg.solve(covariance + regularization[:, None, None] * np.eye(channels), cross)
+                    del estimated, error, weights
+                # 音色の推定に使ったスペクトルはここまでなので、音量の推定へ進む前に解放する
+                del gain_reference, gain_conjugate
             # 推定した音色を参照へ適用し、音量の変化は再構成した波形への倍率として扱う
             estimated = np.einsum('ftc,fco->fto', reference_spectrum, filters)
             corrected = transform.istft(estimated.transpose(2, 0, 1), k1=len(target)).T
+            del estimated
             corrected_spectrum = transform.stft(corrected.T)
             target_channels = target_spectrum.transpose(2, 0, 1)
             power = np.abs(corrected_spectrum) ** 2
@@ -373,7 +376,10 @@ class ReferenceFilter:
                 denominator = uniform_filter1d(np.sum(power * weights, axis=(0, 1)), size=3)
                 # 実際の音量は音色係数との積で決まるため、倍率の上限を固定せず非負の推定値を使う
                 gains = np.maximum(numerator / np.maximum(denominator, 1e-12), 0)
+                del error, weights
             envelope = np.interp(np.arange(len(target)) / sample_rate, transform.t(len(target)), gains)
+            # 次の反復で大きな配列を作る前に、使い終えたスペクトルと重みの領域を再利用できるようにする
+            del corrected_spectrum, power, cross
         # 音色補正で範囲の外へにじんだ成分を除き、対応を確認した場所だけを減算対象に保つ
         corrected *= envelope[:, None]
         corrected[np.all(prediction == 0, axis=1)] = 0

@@ -4,7 +4,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -14,7 +14,7 @@ from typing import Any, Literal, Self
 
 import numpy as np
 import soundfile as sf
-from joblib.externals.loky import Future, ProcessPoolExecutor
+from threadpoolctl import threadpool_limits
 
 from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.filtering import ReferenceFilter
@@ -507,25 +507,15 @@ class Canceller:
             )
             for scene in scenes
         )
-        process_workers = min(max(1, window_count), self._cpu_workers)
-        band_workers = min(8, max(1, self._cpu_workers // process_workers))
+        window_workers = min(max(1, window_count), self._cpu_workers)
+        band_workers = min(8, max(1, self._cpu_workers // window_workers))
         completed_windows = 0
         report_progress(self._on_progress_detail, ProgressUpdate('subtract', total=window_count, unit='windows'))
-        # 複数の窓があるときだけ子プロセスを使い、短い入力では起動時間とメモリの増加を避ける
-        ## loky は呼び出し元の main ガードを必要としないため、スクリプトや Notebook からのライブラリ利用を保てる
-        # 行列演算の内部スレッドは子プロセスごとに1本へ固定し、窓と帯域へ CPU を配分する
-        executor = (
-            ProcessPoolExecutor(
-                max_workers=process_workers,
-                env={
-                    'OPENBLAS_NUM_THREADS': '1',
-                    'OMP_NUM_THREADS': '1',
-                    'MKL_NUM_THREADS': '1',
-                },
-            )
-            if process_workers > 1
-            else None
-        )
+        # 数値計算が GIL を解放するため、窓をスレッドへ配り、計算ライブラリの常駐領域を共有する
+        executor = ThreadPoolExecutor(max_workers=window_workers) if window_workers > 1 else None
+        # 行列演算の内部並列を1本へ絞り、窓と帯域へ割り当てた CPU 数に収める
+        ## 呼び出し元も同じ数値計算ライブラリを使うため、処理の終了時に元の設定へ戻す
+        native_limits = threadpool_limits(limits=1, user_api='blas')
 
         def prepare_windows() -> Iterator[tuple[int, int, Audio, Audio, list[Audio] | None]]:
             """
@@ -570,14 +560,14 @@ class Canceller:
                         break
 
         windows = prepare_windows()
-        pending: deque[tuple[int, int, Audio, Future]] = deque()
+        pending: deque[tuple[int, int, Audio, Future[Audio]]] = deque()
 
-        def wait_for_window(future: Future) -> Audio:
+        def wait_for_window(future: Future[Audio]) -> Audio:
             """
             先頭の窓を待つ間も完了数を通知し、合成は送信順で行う。
 
             Args:
-                future (Future): 次に合成する窓の推定処理
+                future (Future[Audio]): 次に合成する窓の推定処理
 
             Returns:
                 Audio: その窓から減算する参照成分
@@ -690,7 +680,7 @@ class Canceller:
                     else:
                         # 次のシーンも先読みし、短いシーンが続いても各コアへ独立した窓を配る
                         ## 送信待ちと完了待ちの配列を最大ワーカー数に抑え、長尺でも一定量だけ保持する
-                        while len(pending) < process_workers:
+                        while len(pending) < window_workers:
                             prepared = next(windows, None)
                             if prepared is None:
                                 break
@@ -746,8 +736,11 @@ class Canceller:
                         )
                     )
         finally:
-            if executor is not None:
-                executor.shutdown(wait=True, kill_workers=True)
+            try:
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                native_limits.restore_original_limits()
         if emitted < source.frames:
             reason = 'no_references' if self._index is None else 'no_reference_match'
             regions.append(Region(emitted, source.frames, 'skipped', reason))

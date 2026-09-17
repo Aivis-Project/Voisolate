@@ -11,12 +11,12 @@ dependencies = [
     # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれない
     "audioread>=3.1.0",
     "huggingface-hub>=0.34.0",
-    "joblib>=1.6.0,<2.0.0",
     "mutagen>=1.47.0,<2.0.0",
     "numpy>=2.2.0",
     "scipy>=1.15.0",
     "soundfile",
     "soxr>=1.0.0",
+    "threadpoolctl>=3.6.0,<4.0.0",
     "torch>=2.12.1,<2.13.0",
     "typer>=0.27.1",
     # audio-separator の起動時に必要な ONNX Runtime は、OS ごとに1種類だけ導入する

@@ -32,7 +32,29 @@ from voisolate.audio import Audio, AudioSource
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
 from voisolate.mixing import ReferenceMixing
+from voisolate.spectral import SpectralTransform
 from voisolate.timeline import AlignmentAnchor, TimelineAlignment
+
+
+@pytest.mark.parametrize('sample_rate', [8000, 44100, 48000, 96000])
+@pytest.mark.parametrize('channels', [1, 2, 8])
+def test_spectral_transform_preserves_scipy_samples(sample_rate: int, channels: int) -> None:
+    """窓の端・奇数の窓長・多チャンネルでも、SciPy と位相・丸め・加算順が一致する。"""
+
+    window_length = round(sample_rate * 2048 / 48000)
+    hop_length = round(sample_rate * 512 / 48000)
+    expected = signal.ShortTimeFFT.from_window(
+        'hann', sample_rate, window_length, window_length - hop_length, scale_to='magnitude'
+    )
+    actual = SpectralTransform(sample_rate, window_length, hop_length)
+    generator = np.random.default_rng(91)
+    for frames in (window_length - window_length // 2, sample_rate + 17):
+        for dtype in (np.float32, np.float64):
+            audio = generator.normal(size=(channels, frames)).astype(dtype)
+            spectrum = expected.stft(audio)
+            np.testing.assert_array_equal(actual.stft(audio), spectrum)
+            np.testing.assert_array_equal(actual.istft(spectrum, k1=frames), expected.istft(spectrum, k1=frames))
+            np.testing.assert_array_equal(actual.t(frames), expected.t(frames))
 
 
 @pytest.mark.parametrize('is_aggressive', [False, True])
