@@ -1212,3 +1212,23 @@ def test_streamed_min_fft_does_not_spike_at_the_tail(tmp_path: Path) -> None:
     combined, _ = sf.read(tmp_path / 'vocals.wav', dtype='float32')
     assert combined.shape == first.shape
     assert float(np.abs(combined).max()) <= 0.8 * 1.05
+
+
+def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> None:
+    """subtract で参照が一致せずスキップしたとき、再開用の作業フォルダを残さない。"""
+
+    input_path = tmp_path / 'recording.wav'
+    reference_path = tmp_path / 'reference.wav'
+    sf.write(input_path, np.linspace(-0.25, 0.25, 44100, dtype=np.float32), 44100, subtype='FLOAT')
+    sf.write(reference_path, np.zeros(44100, dtype=np.float32), 44100, subtype='FLOAT')
+
+    def cancel_file(source: Path, target: Path) -> SimpleNamespace:
+        shutil.copyfile(source, target)
+        return SimpleNamespace(regions=[])
+
+    with patch('voisolate.separator.Canceller') as canceller:
+        canceller.return_value.cancel_file.side_effect = cancel_file
+        with Separator(mode='subtract', references=[reference_path]) as separator:
+            with pytest.raises(ValueError, match='No reference matched'):
+                separator.separate_file(input_path)
+    assert work_directory_for(input_path, 'subtract').exists() is False

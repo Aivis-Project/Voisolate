@@ -499,6 +499,8 @@ class Separator:
             _write_manifest(manifest_path, conditions)
         if self.mode is SeparationMode.Subtract:
             if not reference_applied:
+                # 一致なしのスキップは失敗ではないので、再開の材料にならない作業フォルダを残さない
+                shutil.rmtree(work, ignore_errors=True)
                 raise ValueError('No reference matched; input was skipped.')
             report_progress(self._on_progress_detail, ProgressUpdate('save', 0, 1, 'files'))
             with AudioSource(model_input) as subtracted:
