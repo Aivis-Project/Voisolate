@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import logging
 import shutil
 import sys
@@ -43,6 +44,9 @@ _MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None,
 MODEL_FILE_DIR = Path.home() / '.cache' / 'audio-separator'
 OUTPUT_SAMPLE_RATE = 44100
 NORMALIZATION_THRESHOLD = 0.9
+# Apple Silicon (MPS) の注意機構はチャンク長の2乗の作業領域を実際に確保するため、既定の12秒のチャンクでは 13GB を超える
+## 5.1秒 (512フレーム) なら 2.2GB に収まり、出力の差は既定比で約 -40dB にとどまる (CUDA は省メモリの注意機構が使えるので既定のまま)
+MPS_SEGMENT_SIZE = 512
 # audio-separator は入力全体と全長の作業配列を同時に持つため、長い入力はこの長さの区画ごとに推論する
 ## 区画の境界はモデルのチャンク間隔にそろえ、余白を付けて推論するので、一括推論と同じ出力になる
 SEGMENT_SECONDS = 1200
@@ -111,12 +115,31 @@ def _resample_file(source_path: Path, target_path: Path, sample_rate: int) -> No
             target.write(np.asarray(resampler.resample_chunk(chunk, last=remaining <= 0), dtype=np.float32))
 
 
+def _uses_mps() -> bool:
+    """
+    audio-separator と同じ判定で、推論が Apple Silicon の MPS で行われるかを返す。
+
+    Returns:
+        bool: CUDA がなく MPS が使える場合は True
+    """
+
+    import platform
+
+    import torch
+
+    if torch.cuda.is_available():
+        return False
+    return bool(
+        hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() and platform.processor() == 'arm'
+    )
+
+
 def _count_chunks(length: int, chunk_size: int, step: int) -> int:
     """
     audio-separator の Roformer 推論が並べるチャンク数を、同じ規則で数える。
 
     チャンクは間隔ごとに置き、残りがチャンク1つに満たなくなった時点で末尾に合わせた1つを足して終わる
-    (audio-separator 0.47 の非公開の配置関数と同じ規則で、古い版にはその関数がないため自前で数える)。
+    (audio-separator 0.46 以降の非公開の配置関数と同じ規則。0.45 以前は間隔ごとに末尾まで並べるだけなので呼び出し側で数える)。
 
     Args:
         length (int): 推論する音声のサンプル数
@@ -313,6 +336,11 @@ class RoformerSeparator:
         ## ログは audio_separator ロガーへ流れるだけになり、表示するかどうかは利用側が決める
         if not logging.getLogger('audio_separator').hasHandlers():
             logging.getLogger('audio_separator').addHandler(logging.NullHandler())
+        # MPS ではチャンクを短くして注意機構の作業領域を抑える。チャンク長は各工程のチャンク計算でも同じ値を使う
+        self._segment_size: int | None = MPS_SEGMENT_SIZE if _uses_mps() else None
+        mdxc_params = dict(inspect.signature(separator_class.__init__).parameters['mdxc_params'].default)
+        if self._segment_size is not None:
+            mdxc_params.update(segment_size=self._segment_size, override_model_segment_size=True)
         # モデルのサンプルレートと音量補正をそろえ、後段では同じ振幅のまま保存する
         separator = separator_class(
             model_file_dir=str(MODEL_FILE_DIR),
@@ -323,6 +351,7 @@ class RoformerSeparator:
             output_single_stem=self._config.output_stem,
             sample_rate=OUTPUT_SAMPLE_RATE,
             use_soundfile=True,
+            mdxc_params=mdxc_params,
             # 工程ごとの INFO ログは量が多いので、警告以上だけを audio_separator ロガーへ流す
             log_level=logging.WARNING,
         )
@@ -435,14 +464,21 @@ class RoformerSeparator:
         model = self._active_model()
         hop_length, dimension = self._timing_config()
         chunk_size = hop_length * (dimension - 1)
-        step = chunk_size // model.overlap
+        # audio-separator 0.46 以降は overlap を「重なる窓の数」として間隔をチャンクの等分にし、
+        ## それより前は overlap を秒として間隔にする (2秒)。区画の境界とつなぎ目の幅は、使われる方の間隔にそろえる
+        is_legacy_schedule = not hasattr(model, '_roformer_chunk_starts')
+        legacy_step = min(int(model.overlap * OUTPUT_SAMPLE_RATE), chunk_size)
+        step = legacy_step if is_legacy_schedule else chunk_size // model.overlap
         # 区画の先頭ではチャンク1つ分、末尾では末尾専用のチャンクが加わる分だけ出力が変わるため、余白はチャンク2つ分にする
         margin = 2 * chunk_size
         crossfade = step
         boundaries = [round(index * frames / segment_count / step) * step for index in range(segment_count)]
         boundaries.append(frames)
         segments = [(max(0, start - margin), min(frames, stop + margin)) for start, stop in pairwise(boundaries)]
-        chunk_counts = [_count_chunks(stop - start, chunk_size, step) for start, stop in segments]
+        chunk_counts = [
+            -(-(stop - start) // step) if is_legacy_schedule else _count_chunks(stop - start, chunk_size, step)
+            for start, stop in segments
+        ]
         total_chunks = sum(chunk_counts)
         merged_path = self.output_dir / f'{output_name}-merged.wav'
         segment_path = temporary_input_dir / 'segment.wav'
@@ -556,7 +592,7 @@ class RoformerSeparator:
         ):
             raise RuntimeError('The Roformer timing configuration is unavailable.')
         hop_length = model_config.get('stft_hop_length') or audio_config.get('hop_length')
-        dimension = inference_config.get('dim_t')
+        dimension = self._segment_size if self._segment_size is not None else inference_config.get('dim_t')
         if not isinstance(hop_length, int) or not isinstance(dimension, int):
             raise RuntimeError('The Roformer timing configuration is invalid.')
         return hop_length, dimension

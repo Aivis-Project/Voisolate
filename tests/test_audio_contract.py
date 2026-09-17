@@ -8,6 +8,7 @@ from io import StringIO
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import av
@@ -1039,6 +1040,10 @@ def test_streamed_min_fft_matches_audio_separator(tmp_path: Path, frames: int) -
 
     import logging
 
+    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
+
+    # onnxruntime がない環境でも読み込めるよう、Voisolate と同じ経路で audio-separator を読み込む
+    _load_separator_class()
     from audio_separator.separator.ensembler import Ensembler
 
     rng = np.random.default_rng(0)
@@ -1148,20 +1153,25 @@ def test_segmented_inference_joins_segments_without_gaps(tmp_path: Path, monkeyp
         calls.append(sf.info(path).frames)
         return [str(generated)]
 
+    # モデルのロードを伴わずに結合処理だけを試すため、分離器を差し替えた状態を直接組み立てる
     model = roformer.RoformerSeparator.__new__(roformer.RoformerSeparator)
     model.mode = 'separate'
     model.output_dir = tmp_path
-    model._temporary_input_dir = None
-    model._on_progress_detail = None
-    model._config = roformer.ROFORMER_MODE_CONFIGS['separate']
-    model.separator = SimpleNamespace(separate=separate, torch_device='cpu')
-    model._model = SimpleNamespace(
-        torch_device='cpu',
-        overlap=2,
-        model_data={'model': {'stft_hop_length': 441}, 'audio': {}, 'inference': {'dim_t': 101}},
-        _roformer_chunk_starts=lambda length, chunk, step: list(range(0, length, step)),
+    model._temporary_input_dir = None  # pyright: ignore[reportPrivateUsage]
+    model._on_progress_detail = None  # pyright: ignore[reportPrivateUsage]
+    model._config = roformer.ROFORMER_MODE_CONFIGS['separate']  # pyright: ignore[reportPrivateUsage]
+    model._segment_size = None  # pyright: ignore[reportPrivateUsage]
+    model.separator = cast(Any, SimpleNamespace(separate=separate, torch_device='cpu'))
+    model._model = cast(  # pyright: ignore[reportPrivateUsage]
+        Any,
+        SimpleNamespace(
+            torch_device='cpu',
+            overlap=2,
+            model_data={'model': {'stft_hop_length': 441}, 'audio': {}, 'inference': {'dim_t': 101}},
+            _roformer_chunk_starts=None,
+        ),
     )
-    merged = model._separate_segments(source, 'input-separate')
+    merged = model._separate_segments(source, 'input-separate')  # pyright: ignore[reportPrivateUsage]
     result, rate = sf.read(merged, dtype='float32')
     assert rate == 44100
     # 境界 (4.5秒と8.5秒) はチャンク間隔 (0.5秒) の倍数に置かれ、前後にチャンク2つ分 (2秒) の余白が付く
@@ -1260,15 +1270,33 @@ def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> No
 def test_chunk_count_matches_audio_separator_schedule(length: int) -> None:
     """自前のチャンク数が、audio-separator の配置関数と同じ数になる。"""
 
-    from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
+    from voisolate.roformer import _count_chunks, _load_separator_class  # pyright: ignore[reportPrivateUsage]
 
-    from voisolate.roformer import _count_chunks
+    # onnxruntime がない環境でも読み込めるよう、Voisolate と同じ経路で audio-separator を読み込む
+    _load_separator_class()
+    from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
 
     schedule = getattr(MDXCSeparator, '_roformer_chunk_starts', None)
     if schedule is None:
         pytest.skip('audio-separator does not expose the chunk schedule')
     for chunk_size, step in ((529200, 264600), (352800, 176400)):
         assert _count_chunks(length, chunk_size, step) == len(schedule(length, chunk_size, step))
+
+
+def test_library_does_not_write_logs_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
+    """ライブラリは標準エラーへ直接ログを書かず、voisolate と audio_separator のロガーへ流すだけにする。"""
+
+    import logging
+
+    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
+
+    assert any(isinstance(handler, logging.NullHandler) for handler in logging.getLogger('voisolate').handlers)
+    separator_class = _load_separator_class()
+    separator_class(log_level=logging.WARNING, output_dir=str(Path.cwd()))
+    logger = logging.getLogger('audio_separator.separator')
+    assert not any(isinstance(handler, logging.StreamHandler) for handler in logger.handlers)
+    logger.warning('Using soundfile for writing.')
+    assert capsys.readouterr().err == ''
 
 
 def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
@@ -1296,20 +1324,3 @@ def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
             result = separator.separate_file(input_path)
     assert result.output_path is not None and result.output_path.exists()
     assert work.exists() is False
-
-
-def test_library_does_not_write_logs_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
-    """ライブラリは標準エラーへ直接ログを書かず、voisolate と audio_separator のロガーへ流すだけにする。"""
-
-    import logging
-
-    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
-
-    assert any(isinstance(handler, logging.NullHandler) for handler in logging.getLogger('voisolate').handlers)
-    separator_class = _load_separator_class()
-    separator_class(log_level=logging.WARNING, output_dir=str(Path.cwd()))
-    logger = logging.getLogger('audio_separator.separator')
-    assert not any(isinstance(handler, logging.StreamHandler) for handler in logger.handlers)
-    logger.warning('Using soundfile for writing.')
-    assert capsys.readouterr().err == ''
-

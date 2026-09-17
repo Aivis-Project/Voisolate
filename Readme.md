@@ -27,9 +27,10 @@ uv build --wheel
 uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 ```
 
-モデルによる分離は NVIDIA GPU または CPU で実行します。  
+モデルによる分離は NVIDIA GPU、Apple Silicon (MPS)、CPU で実行します。  
 長い音声には NVIDIA GPU を推奨します。参照音源との対応検索と減算は CPU で処理します。  
-参照減算は他の操作へ1コア分を残す並列数を上限とし、工程と音声区間の数に応じて CPU を使います。
+参照減算は他の操作へ1コア分を残す並列数を上限とし、工程と音声区間の数に応じて CPU を使います。  
+Apple Silicon では注意機構の作業領域を抑えるためにモデルのチャンクを5秒に短くして推論します (出力の差は既定比で約 -40dB)。
 
 `uv sync` では Windows x64 と Linux x64 に CUDA 13.0 版の PyTorch が入ります。  
 wheel のインストール先では、その環境で使用する PyTorch を用意してください。
