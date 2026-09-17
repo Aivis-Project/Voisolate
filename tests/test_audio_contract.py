@@ -1330,3 +1330,23 @@ def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
             result = separator.separate_file(input_path)
     assert result.output_path is not None and result.output_path.exists()
     assert work.exists() is False
+
+
+def test_inst_only_result_reports_instrumental_peak(tmp_path: Path) -> None:
+    """インストだけを保存したとき、結果のピークは保存したインストのものになる。"""
+
+    source = tmp_path / 'input.wav'
+    audio = np.asarray(np.linspace(-0.4, 0.4, 44100), dtype=np.float32)[:, None].repeat(2, axis=1)
+    sf.write(source, audio, 44100, subtype='FLOAT')
+
+    def quarter(input_path: Path, output_path: Path) -> None:
+        decoded, rate = sf.read(input_path, dtype='float32', always_2d=True)
+        sf.write(output_path, decoded * np.float32(0.25), rate, subtype='FLOAT')
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = quarter
+        with Separator(mode='separate') as separator:
+            result = separator.separate_file(source, stem='inst')
+    assert result.output_path == tmp_path / 'input.voisolate-separate-inst.flac'
+    assert abs(result.output_peak - 0.3) < 1e-4
+

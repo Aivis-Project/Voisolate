@@ -663,7 +663,8 @@ class Separator:
                         reference_value,
                         on_progress_detail=self._on_progress_detail,
                     )
-                if output_stem == 'vocals':
+                # 結果のピークは output_path に置くファイルのもの (声。インストだけを保存するときはインスト)
+                if output_stem == 'vocals' or selected_stem is Stem.Inst:
                     output_peak = peak
                 completed_outputs += 1
                 report_progress(
