@@ -29,7 +29,9 @@ uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 Model inference runs on NVIDIA GPUs or on the CPU. A GPU is recommended for long recordings.  
 Reference matching and cancellation always run on the CPU.  
 Cancellation reserves one CPU core when choosing its worker count. Actual concurrency depends on the stage and available audio segments.  
-`uv sync` installs the CUDA 13.0 build of PyTorch on Windows x64 and Linux x64; when installing the wheel elsewhere, provide the PyTorch build for that environment.  
+`uv sync` installs the CUDA 13.0 build of PyTorch on Windows x64 and Linux x64.  
+With `pip install`, the PyTorch wheel for Linux bundles CUDA, but the Windows wheel is CPU-only, so install a CUDA build first by following the [PyTorch instructions](https://pytorch.org/get-started/locally/).  
+PyTorch 2.8.0 or later is supported with no upper bound (on Apple Silicon, audio-separator 0.47 and later require 2.13 or later).  
 On Apple Silicon (MPS) the models run on 5-second chunks to keep the attention working memory small (the output differs from the default by about -40dB).
 
 The separation models are downloaded on first use into `~/.cache/audio-separator/`.  

@@ -1964,7 +1964,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "audio-separator", specifier = ">=0.45.0,<0.48.0" },
+    { name = "audio-separator", specifier = ">=0.45.0" },
     { name = "audioread", specifier = ">=3.1.0" },
     { name = "av", specifier = ">=16.1.0,<19.0.0" },
     { name = "huggingface-hub", specifier = ">=0.34.0" },
@@ -1974,8 +1974,8 @@ requires-dist = [
     { name = "soundfile" },
     { name = "soxr", specifier = ">=1.0.0" },
     { name = "threadpoolctl", specifier = ">=3.6.0,<4.0.0" },
-    { name = "torch", marker = "(platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32')", specifier = ">=2.12.1,<2.13.0" },
-    { name = "torch", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = ">=2.12.1,<2.13.0", index = "https://download.pytorch.org/whl/cu130" },
+    { name = "torch", marker = "(platform_machine != 'x86_64' and sys_platform == 'linux') or (platform_machine != 'AMD64' and sys_platform == 'win32') or (sys_platform != 'linux' and sys_platform != 'win32')", specifier = ">=2.8.0" },
+    { name = "torch", marker = "(platform_machine == 'x86_64' and sys_platform == 'linux') or (platform_machine == 'AMD64' and sys_platform == 'win32')", specifier = ">=2.8.0", index = "https://download.pytorch.org/whl/cu130" },
     { name = "typer", specifier = ">=0.27.1" },
 ]
 

@@ -7,7 +7,8 @@ license = "MIT"
 license-files = ["License.txt"]
 requires-python = ">=3.13,<3.15"
 dependencies = [
-    "audio-separator>=0.45.0,<0.48.0",
+    # 0.46 以降は overlap の意味が変わり Roformer のチャンク配置も変わったが、どちらの規則にも合わせて分割推論する
+    "audio-separator>=0.45.0",
     "av>=16.1.0,<19.0.0",
     # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれない
     "audioread>=3.1.0",
@@ -18,7 +19,8 @@ dependencies = [
     "soundfile",
     "soxr>=1.0.0",
     "threadpoolctl>=3.6.0,<4.0.0",
-    "torch>=2.12.1,<2.13.0",
+    # 2.8.0 で実モデルの推論とテストが通ることを確認済み。Apple Silicon では audio-separator 0.47 が 2.13 以降を要求する
+    "torch>=2.8.0",
     "typer>=0.27.1",
 ]
 

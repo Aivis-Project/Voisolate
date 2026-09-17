@@ -33,7 +33,8 @@ uv pip install dist/voisolate-1.0.0-py3-none-any.whl
 Apple Silicon では注意機構の作業領域を抑えるためにモデルのチャンクを5秒に短くして推論します (出力の差は既定比で約 -40dB)。
 
 `uv sync` では Windows x64 と Linux x64 に CUDA 13.0 版の PyTorch が入ります。  
-wheel のインストール先では、その環境で使用する PyTorch を用意してください。
+`pip install` で入れる場合、Linux の PyTorch は CUDA 同梱ですが、Windows は CPU 版が入るので、先に [PyTorch の案内](https://pytorch.org/get-started/locally/) に従って CUDA 版を入れてください。  
+PyTorch は 2.8.0 以降に対応し、上限は設けていません (Apple Silicon では audio-separator 0.47 以降が 2.13 以降を要求します)。
 
 分離モデルは初回の利用時に取得し、ホームディレクトリの `.cache/audio-separator/` に保存します。  
 処理中は音声を一時的な float32 WAV へ保存するため、入力の長さに応じたディスク空き容量が必要です。  
