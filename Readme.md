@@ -9,6 +9,9 @@ BGM や楽曲など「消したい音の元音源」を持っている場合は�
 
 英語版の説明は [Readme_English.md](Readme_English.md) にあります。
 
+> [!NOTE]  
+> Voisolate は Aivis Project の公式サポート対象の製品ではありません。
+
 ## インストール
 
 Python 3.13 または 3.14 で動作します。  

@@ -9,6 +9,9 @@ It also works for isolating vocals for remixing, and for the reverse: removing t
 
 The Japanese version of this document is [Readme.md](Readme.md).
 
+> [!NOTE]  
+> Voisolate is not an officially supported Aivis Project product.
+
 ## Installation
 
 Voisolate requires Python 3.13 or 3.14. Audio decoding uses the FFmpeg libraries bundled with PyAV, so an external `ffmpeg` command is not required.  
