@@ -5,6 +5,7 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import platform
 import shutil
 import sys
 import time
@@ -22,7 +23,12 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 import av
 import numpy as np
 import soundfile as sf
+import soxr
+import torch
+from huggingface_hub import hf_hub_download
+from ml_collections import ConfigDict
 
+from voisolate.audio import AudioSource
 from voisolate.progress import DetailedProgressCallback, ProgressUpdate, report_progress
 
 
@@ -99,8 +105,6 @@ def _resample_file(source_path: Path, target_path: Path, sample_rate: int, frame
         frames (int): 出力のサンプル数 (足りない分は無音で埋め、余る分は切り詰める)
     """
 
-    import soxr
-
     with (
         sf.SoundFile(source_path) as source,
         sf.SoundFile(
@@ -132,10 +136,6 @@ def _uses_mps() -> bool:
     Returns:
         bool: CUDA がなく MPS が使える場合は True
     """
-
-    import platform
-
-    import torch
 
     if torch.cuda.is_available():
         return False
@@ -231,8 +231,6 @@ def _load_separator_class() -> type[Separator]:
             MDXC の PyTorch 転送先を、ONNX Runtime に依存せず選ぶ。
             """
 
-            import torch
-
             system_info = self.get_system_info()
             self.torch_device_cpu = torch.device('cpu')
             self.torch_device_mps = None
@@ -287,7 +285,7 @@ def _require_mdxc_model(separator: Separator) -> MDXCSeparator:
         RuntimeError: MDXC モデルがロードされていない場合
     """
 
-    # MDXCSeparator の import は torch を読み込むため、モデルを使う段階まで遅らせる
+    # audio-separator は読み込み時に onnxruntime を必須で import するため、_load_separator_class() で読み込み済みのモジュールを参照する
     from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
 
     model_instance = separator.model_instance
@@ -620,9 +618,6 @@ class RoformerSeparator:
         モデル参照を外し、呼び出し側が推論用メモリを解放できる状態にする。
         """
 
-        # torch を使うモデルの解放時だけ読み込み、ライブラリの import は軽量に保つ
-        import torch
-
         self._model = None
         self.separator = None
         gc.collect()
@@ -636,8 +631,6 @@ class RoformerSeparator:
         Args:
             device (str): PyTorch が解釈できる転送先デバイス
         """
-
-        import torch
 
         model = self._active_model()
         target = torch.device(device)
@@ -659,8 +652,7 @@ class RoformerSeparator:
     def _install_progress_callback() -> None:
         """既存の推論ループから、チャンクの計算完了を取り出す。"""
 
-        # モデルを使う段階でだけ torch を読み込み、減算単独の起動を軽く保つ
-        import torch
+        # audio-separator は読み込み時に onnxruntime を必須で import するため、_load_separator_class() で読み込み済みのモジュールを参照する
         from audio_separator.separator.architectures import mdxc_separator
 
         original_tqdm = mdxc_separator.tqdm
@@ -728,9 +720,6 @@ class RoformerSeparator:
         repository = self._config.hugging_face_repo_id
         if repository is None:
             raise RuntimeError('A Hugging Face repository is required for this model.')
-
-        # Hugging Face のクライアントはモデルを実際に使うときだけ必要なので、ライブラリの import 時には読み込まない
-        from huggingface_hub import hf_hub_download
 
         MODEL_FILE_DIR.mkdir(parents=True, exist_ok=True)
         for source_filename, local_filename in self._config.hugging_face_files:
@@ -807,8 +796,6 @@ class RoformerSeparator:
         converted_path = temporary_input_dir / 'input.wav'
         try:
             if source_info is not None and source_info.channels <= 2:
-                from voisolate.audio import AudioSource
-
                 with (
                     AudioSource(source_path) as source,
                     sf.SoundFile(
@@ -861,8 +848,6 @@ class RoformerSeparator:
         instruments = training_config.get('instruments')
         if target_instrument is not None and isinstance(instruments, list) and instruments != [target_instrument]:
             # MDXCSeparator は設定を ml_collections.ConfigDict へ変換して保持するため、実際の型を確認してから書き換える
-            from ml_collections import ConfigDict
-
             runtime_training_config = model.model_data_cfgdict.get('training')
             if not isinstance(runtime_training_config, ConfigDict):
                 raise RuntimeError('The Roformer runtime training configuration is unavailable.')

@@ -14,16 +14,67 @@ from enum import StrEnum
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import TracebackType
-from typing import Any, Self
+from typing import IO, Any, Self
 
 import numpy as np
 import soundfile as sf
+import soxr
+from mutagen.flac import FLAC
 
 from voisolate.audio import Audio, AudioOutput, AudioSource, ReferenceTracks
 from voisolate.canceller import CancellationResult, Canceller
 from voisolate.ensemble import combine_min_fft
 from voisolate.progress import DetailedProgressCallback, ProgressStage, ProgressUpdate, report_progress
 from voisolate.roformer import ROFORMER_MODE_CONFIGS, RoformerMode, RoformerSeparator
+
+
+# 作業フォルダのロックに使うファイルロックは OS ごとに別のモジュールで提供されるため、ロックと解放を OS ごとに定義する
+if sys.platform == 'win32':
+    import msvcrt
+
+    def _lock_file(file: IO[str]) -> None:
+        """
+        ファイルの先頭1バイトを、待たずに排他ロックする。
+
+        Args:
+            file (IO[str]): ロックするファイル
+        """
+
+        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock_file(file: IO[str]) -> None:
+        """
+        _lock_file() でロックしたファイルを解放する。
+
+        Args:
+            file (IO[str]): 解放するファイル
+        """
+
+        file.seek(0)
+        msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_file(file: IO[str]) -> None:
+        """
+        ファイル全体を、待たずに排他ロックする。
+
+        Args:
+            file (IO[str]): ロックするファイル
+        """
+
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_file(file: IO[str]) -> None:
+        """
+        _lock_file() でロックしたファイルを解放する。
+
+        Args:
+            file (IO[str]): 解放するファイル
+        """
+
+        fcntl.flock(file.fileno(), fcntl.LOCK_UN)
 
 
 PRODUCT_VERSION = '1.0.0'
@@ -156,8 +207,6 @@ def read_voisolate_tags(path: str | Path) -> dict[str, str]:
     """
 
     try:
-        from mutagen.flac import FLAC
-
         audio = FLAC(str(path))
     except Exception:
         return {}
@@ -242,8 +291,6 @@ def _write_flac(
                 report_progress(
                     on_progress_detail, ProgressUpdate('save', stop, frames, 'samples', 'Write FLAC', path.name)
                 )
-        from mutagen.flac import FLAC
-
         tags = FLAC(str(temporary_path))
         tags['VOISOLATE_VERSION'] = PRODUCT_VERSION
         tags['VOISOLATE_MODE'] = mode.value
@@ -928,8 +975,6 @@ def _resample_to_wav(
         subtract_path (Path | None): 出力と同じ形式の波形を、変換後の各区間から差し引く場合に指定する
     """
 
-    import soxr
-
     temporary_path = target_path.with_name(f'{target_path.name}.part')
     with (
         AudioSource(source_path) as source,
@@ -1053,14 +1098,7 @@ class _WorkLock:
         self._path = work / 'lock'
         self._file = self._path.open('a+')
         try:
-            if sys.platform == 'win32':
-                import msvcrt
-
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _lock_file(self._file)
         except OSError:
             self._file.close()
             raise RuntimeError(f'Another process is already processing this input (work folder: {work}).') from None
@@ -1071,15 +1109,7 @@ class _WorkLock:
         if self._file.closed:
             return
         try:
-            if sys.platform == 'win32':
-                import msvcrt
-
-                self._file.seek(0)
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+            _unlock_file(self._file)
         finally:
             self._file.close()
 

@@ -1,6 +1,6 @@
-"""サンプル配置、ピーク、元ファイルの保護に関する公開 API の回帰試験。"""
-
+# pyright: reportPrivateUsage=false
 import errno
+import logging
 import shutil
 import threading
 from concurrent.futures import CancelledError
@@ -30,6 +30,7 @@ from voisolate import (
     cancel,
     cancel_file,
     read_voisolate_tags,
+    roformer,
 )
 from voisolate.__main__ import CLIProgress, app
 from voisolate.audio import Audio, AudioSource
@@ -38,7 +39,8 @@ from voisolate.ensemble import combine_min_fft
 from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
 from voisolate.mixing import ReferenceMixing
-from voisolate.separator import work_directory_for
+from voisolate.roformer import _count_chunks, _load_separator_class, _resample_file
+from voisolate.separator import _WorkLock, work_directory_for
 from voisolate.spectral import SpectralTransform
 from voisolate.timeline import AlignmentAnchor, TimelineAlignment
 
@@ -1044,11 +1046,7 @@ def test_reference_fade_keeps_cancelling_across_a_pause(has_pause: bool) -> None
 def test_streamed_min_fft_matches_audio_separator(tmp_path: Path, frames: int) -> None:
     """区間ごとの合成が、audio-separator の min_fft と同じ長さ・同じ波形を返す。"""
 
-    import logging
-
-    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
-
-    # onnxruntime がない環境でも読み込めるよう、Voisolate と同じ経路で audio-separator を読み込む
+    # audio-separator は読み込み時に onnxruntime を必須で import するため、onnxruntime を依存に含めない Voisolate の経路で読み込んでから import する
     _load_separator_class()
     from audio_separator.separator.ensembler import Ensembler
 
@@ -1145,8 +1143,6 @@ def test_separator_resumes_from_completed_stages(tmp_path: Path) -> None:
 def test_segmented_inference_joins_segments_without_gaps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """区画ごとの推論結果を余白のクロスフェードでつなぎ、同じ出力なら元の波形が保たれる。"""
 
-    from voisolate import roformer
-
     monkeypatch.setattr(roformer, 'SEGMENT_SECONDS', 4)
     rng = np.random.default_rng(0)
     frames = 44100 * 13 + 777
@@ -1198,8 +1194,6 @@ def test_instrumental_is_original_minus_vocals(tmp_path: Path) -> None:
     sf.write(source, audio, 48000, subtype='FLOAT')
 
     def quarter(input_path: Path, output_path: Path) -> None:
-        import soxr
-
         decoded, rate = sf.read(input_path, dtype='float32', always_2d=True)
         sf.write(output_path, soxr.resample(decoded, rate, 44100) * np.float32(0.25), 44100, subtype='FLOAT')
 
@@ -1209,7 +1203,6 @@ def test_instrumental_is_original_minus_vocals(tmp_path: Path) -> None:
             separator.separate_file(source, stem='both')
     vocals, _ = sf.read(tmp_path / 'input.voisolate-separate.flac', dtype='float32')
     instrumental, _ = sf.read(tmp_path / 'input.voisolate-separate-inst.flac', dtype='float32')
-    import soxr
 
     resampled = soxr.resample(audio, 48000, 44100)
     assert instrumental.shape == vocals.shape == resampled.shape
@@ -1238,8 +1231,6 @@ def test_separate_array_matches_input_format_for_both_stems(tmp_path: Path) -> N
     audio = np.asarray(np.linspace(-0.25, 0.25, 16000 * 2), dtype=np.float32)[:, None]
 
     def half(input_path: Path, output_path: Path) -> None:
-        import soxr
-
         decoded, rate = sf.read(input_path, dtype='float32', always_2d=True)
         stereo = np.repeat(soxr.resample(decoded, rate, 44100), 2, axis=1)
         sf.write(output_path, stereo * np.float32(0.5), 44100, subtype='FLOAT')
@@ -1278,9 +1269,7 @@ def test_subtract_without_a_match_leaves_no_work_directory(tmp_path: Path) -> No
 def test_chunk_count_matches_audio_separator_schedule(length: int) -> None:
     """自前のチャンク数が、audio-separator の配置関数と同じ数になる。"""
 
-    from voisolate.roformer import _count_chunks, _load_separator_class  # pyright: ignore[reportPrivateUsage]
-
-    # onnxruntime がない環境でも読み込めるよう、Voisolate と同じ経路で audio-separator を読み込む
+    # audio-separator は読み込み時に onnxruntime を必須で import するため、onnxruntime を依存に含めない Voisolate の経路で読み込んでから import する
     _load_separator_class()
     from audio_separator.separator.architectures.mdxc_separator import MDXCSeparator
 
@@ -1294,10 +1283,6 @@ def test_chunk_count_matches_audio_separator_schedule(length: int) -> None:
 def test_library_does_not_write_logs_to_stderr(capsys: pytest.CaptureFixture[str]) -> None:
     """ライブラリは標準エラーへ直接ログを書かず、voisolate と audio_separator のロガーへ流すだけにする。"""
 
-    import logging
-
-    from voisolate.roformer import _load_separator_class  # pyright: ignore[reportPrivateUsage]
-
     assert any(isinstance(handler, logging.NullHandler) for handler in logging.getLogger('voisolate').handlers)
     separator_class = _load_separator_class()
     separator_class(log_level=logging.WARNING, output_dir=str(Path.cwd()))
@@ -1309,8 +1294,6 @@ def test_library_does_not_write_logs_to_stderr(capsys: pytest.CaptureFixture[str
 
 def test_work_directory_is_locked_while_processing(tmp_path: Path) -> None:
     """同じ入力を別のプロセスが処理中なら、作業フォルダを共有せずにエラーで止まる。"""
-
-    from voisolate.separator import _WorkLock  # pyright: ignore[reportPrivateUsage]
 
     input_path = tmp_path / 'recording.wav'
     sf.write(input_path, np.linspace(-0.25, 0.25, 44100, dtype=np.float32), 44100, subtype='FLOAT')
@@ -1356,8 +1339,6 @@ def test_inst_only_result_reports_instrumental_peak(tmp_path: Path) -> None:
 @pytest.mark.parametrize('frames', [48000 * 3 + 7, 48000 * 3 + 8])
 def test_resample_file_matches_requested_length(tmp_path: Path, frames: int) -> None:
     """48kHz の入力を 44.1kHz へ変換したファイルが、後段と同じ丸めのサンプル数になる。"""
-
-    from voisolate.roformer import _resample_file  # pyright: ignore[reportPrivateUsage]
 
     source = tmp_path / 'in.wav'
     sf.write(source, np.zeros((frames, 2), dtype=np.float32), 48000, subtype='FLOAT')

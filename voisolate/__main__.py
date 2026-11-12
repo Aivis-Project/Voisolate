@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Annotated, ClassVar
 
 import typer
+from huggingface_hub.utils import disable_progress_bars
 from rich.console import Console, Group
 from rich.live import Live
 from rich.progress_bar import ProgressBar
@@ -52,8 +53,6 @@ def _configure_logging() -> None:
             logger.addHandler(handler)
         # 利用側がルートロガーを設定している環境でも、CLI の表示と二重に出ないようにする
         logger.propagate = False
-    from huggingface_hub.utils import disable_progress_bars
-
     disable_progress_bars()
 
 
