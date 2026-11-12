@@ -5,31 +5,32 @@ description = "Voice extraction with optional reference-guided audio cancellatio
 readme = "Readme.md"
 license = "MIT"
 license-files = ["License.txt"]
-requires-python = ">=3.13,<3.15"
+requires-python = ">=3.13"
 dependencies = [
-    # 0.46 以降は overlap の意味が変わり Roformer のチャンク配置も変わったが、どちらの規則にも合わせて分割推論する
-    "audio-separator>=0.45.0",
-    "av>=16.1.0,<19.0.0",
-    # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれない
+    "audio-separator>=0.47.0",
+    "av>=19.0.0",
+    # audio-separator が直接 import するが、librosa 1.0 以降の依存には含まれないため明示的に定義している
     "audioread>=3.1.0",
     "huggingface-hub>=0.34.0",
-    "mutagen>=1.47.0,<2.0.0",
+    "mutagen>=1.47.0",
     "numpy>=2.2.0",
     "scipy>=1.15.0",
-    "soundfile",
+    "soundfile>=0.13.0",
     "soxr>=1.0.0",
-    "threadpoolctl>=3.6.0,<4.0.0",
-    # 2.8.0 で実モデルの推論とテストが通ることを確認済み。Apple Silicon では audio-separator 0.47 が 2.13 以降を要求する
-    "torch>=2.8.0",
-    "typer>=0.27.1",
+    "threadpoolctl>=3.6.0",
+    # PyTorch のバージョン要件は概ね audio-separator 0.47 の定義に揃えている
+    # (バージョン下限のみ Voisolate では 2.8.0 以降に引き上げ)
+    "torch>=2.8.0; sys_platform != 'darwin' or platform_machine != 'arm64'",
+    "torch>=2.13.0; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "typer>=0.25.0",
 ]
 
 [dependency-groups]
 dev = [
-    "pyright>=1.1.407,<2.0.0",
-    "pytest>=8.2.0,<9.0.0",
+    "pyright>=1.1.407",
+    "pytest>=9.1.1",
     "ruff>=0.14.6,<1.0.0",
-    "taskipy>=1.14.1,<2.0.0",
+    "taskipy>=1.14.1",
 ]
 
 [project.scripts]
