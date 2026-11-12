@@ -35,9 +35,11 @@ type RoformerMode = Literal['separate', 'denoise']
 
 
 # 工程名、通知先、デバイスに加え、分割推論では完了済みチャンク数の下駄と全区画の総数を持つ
-_MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None, str, int, int | None] | None] = ContextVar(
-    'voisolate_model_progress',
-    default=None,
+_MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None, str, int, int | None] | None] = (
+    ContextVar(
+        'voisolate_model_progress',
+        default=None,
+    )
 )
 
 
@@ -137,9 +139,7 @@ def _uses_mps() -> bool:
 
     if torch.cuda.is_available():
         return False
-    return bool(
-        hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() and platform.processor() == 'arm'
-    )
+    return bool(hasattr(torch.backends, 'mps') and torch.backends.mps.is_available() and platform.processor() == 'arm')
 
 
 def _count_chunks(length: int, chunk_size: int, step: int) -> int:
@@ -525,7 +525,9 @@ class RoformerSeparator:
                             cursor += len(head)
                         keep_stop = last_kept if is_last else last_kept - 2 * crossfade
                         while cursor < keep_stop:
-                            chunk = generated.read(min(keep_stop - cursor, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True)
+                            chunk = generated.read(
+                                min(keep_stop - cursor, OUTPUT_SAMPLE_RATE * 30), dtype='float32', always_2d=True
+                            )
                             if len(chunk) == 0:
                                 break
                             merged.write(chunk)
@@ -539,7 +541,9 @@ class RoformerSeparator:
             segment_path.unlink(missing_ok=True)
         return merged_path
 
-    def _run_separator(self, source_path: Path, output_name: str, completed_chunks: int, total_chunks: int | None) -> Path:
+    def _run_separator(
+        self, source_path: Path, output_name: str, completed_chunks: int, total_chunks: int | None
+    ) -> Path:
         """
         audio-separator に1回の推論を任せ、生成された WAV の場所を返す。
 
@@ -558,7 +562,13 @@ class RoformerSeparator:
             raise RuntimeError('The Roformer separator has been released.')
         # 通知先をこの呼び出しへ結び付け、別の分離器の tqdm は元の動作を保つ
         token = _MODEL_PROGRESS.set(
-            (self.mode, self._on_progress_detail, str(self._active_model().torch_device), completed_chunks, total_chunks)
+            (
+                self.mode,
+                self._on_progress_detail,
+                str(self._active_model().torch_device),
+                completed_chunks,
+                total_chunks,
+            )
         )
         try:
             output_files = separator.separate(
@@ -753,9 +763,17 @@ class RoformerSeparator:
         temporary_input_dir = self._temporary_input_dir or self.output_dir
         temporary_input_dir.mkdir(parents=True, exist_ok=True)
         scaled_path = temporary_input_dir / 'scaled-input.wav'
-        with sf.SoundFile(source_path) as source, sf.SoundFile(
-            scaled_path, mode='w', samplerate=source.samplerate, channels=source.channels, format='WAV', subtype='FLOAT'
-        ) as target:
+        with (
+            sf.SoundFile(source_path) as source,
+            sf.SoundFile(
+                scaled_path,
+                mode='w',
+                samplerate=source.samplerate,
+                channels=source.channels,
+                format='WAV',
+                subtype='FLOAT',
+            ) as target,
+        ):
             while True:
                 chunk = source.read(44100 * 30, dtype='float32', always_2d=True)
                 if len(chunk) == 0:

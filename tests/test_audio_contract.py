@@ -1061,7 +1061,9 @@ def test_streamed_min_fft_matches_audio_separator(tmp_path: Path, frames: int) -
     assert expected is not None
     expected = expected.T
     updates: list[ProgressUpdate] = []
-    rate = combine_min_fft(tmp_path / 'first.wav', tmp_path / 'second.wav', tmp_path / 'vocals.wav', on_progress_detail=updates.append)
+    rate = combine_min_fft(
+        tmp_path / 'first.wav', tmp_path / 'second.wav', tmp_path / 'vocals.wav', on_progress_detail=updates.append
+    )
     combined, _ = sf.read(tmp_path / 'vocals.wav', dtype='float32')
     assert rate == 44100
     assert combined.shape == expected.shape

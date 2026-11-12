@@ -225,7 +225,12 @@ def _write_flac(
         report_progress(on_progress_detail, ProgressUpdate('save', 0, frames, 'samples', 'Write FLAC', path.name))
         # 量子化と音量調整は全体で共通とし、書き込みだけを分けて実際の保存量を通知する
         with sf.SoundFile(
-            temporary_path, 'w', samplerate=source.sample_rate, channels=source.channels, format='FLAC', subtype='PCM_24'
+            temporary_path,
+            'w',
+            samplerate=source.sample_rate,
+            channels=source.channels,
+            format='FLAC',
+            subtype='PCM_24',
         ) as output:
             for first in range(0, frames, block):
                 stop = min(frames, first + block)
@@ -284,7 +289,11 @@ class Separator:
         )
         self._on_progress_detail = on_progress_detail
         self._is_aggressive = is_aggressive
-        self._canceller = Canceller(references, is_aggressive=is_aggressive, on_progress_detail=on_progress_detail) if references else None
+        self._canceller = (
+            Canceller(references, is_aggressive=is_aggressive, on_progress_detail=on_progress_detail)
+            if references
+            else None
+        )
         self._models: dict[RoformerMode, RoformerSeparator] = {}
         self._temporary: TemporaryDirectory[str] | None = None
         self._is_closed = False
@@ -849,7 +858,9 @@ class Separator:
 
     @staticmethod
     def _validate_output(output_path: Path, protected_paths: Sequence[Path], overwrite: bool) -> None:
-        if output_path in protected_paths or any(path.exists() and output_path.exists() and output_path.samefile(path) for path in protected_paths):
+        if output_path in protected_paths or any(
+            path.exists() and output_path.exists() and output_path.samefile(path) for path in protected_paths
+        ):
             raise ValueError('Output must differ from the input and reference files.')
         if output_path.suffix.lower() not in ('.flac', '.wav'):
             raise ValueError('Output must use the .flac extension.')
@@ -950,7 +961,8 @@ def _resample_to_wav(
                 target.write(chunk)
                 written += len(chunk)
             report_progress(
-                on_progress_detail, ProgressUpdate(stage, stop, source.frames, 'samples', 'Read audio', source_path.name)
+                on_progress_detail,
+                ProgressUpdate(stage, stop, source.frames, 'samples', 'Read audio', source_path.name),
             )
         # リサンプルで端数が減った分は、配列版と同じく末尾を無音で埋める
         while written < frames:

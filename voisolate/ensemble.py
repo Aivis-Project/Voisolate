@@ -47,7 +47,12 @@ def combine_min_fft(
         AudioSource(first_path) as first,
         AudioSource(second_path) as second,
         sf.SoundFile(
-            temporary_path, mode='w', samplerate=first.sample_rate, channels=first.channels, format='WAV', subtype='FLOAT'
+            temporary_path,
+            mode='w',
+            samplerate=first.sample_rate,
+            channels=first.channels,
+            format='WAV',
+            subtype='FLOAT',
         ) as target,
     ):
         if first.sample_rate != second.sample_rate:
@@ -73,9 +78,7 @@ def combine_min_fft(
             # 音声の外側は無音で読めるので、librosa の中央合わせと同じフレーム配置になる
             sample_start = block_start * HOP_LENGTH - half
             sample_stop = sample_start + (block_frames - 1) * HOP_LENGTH + FFT_LENGTH
-            spectra = [
-                _stft(source.read(sample_start, sample_stop), window) for source in (first, second)
-            ]
+            spectra = [_stft(source.read(sample_start, sample_stop), window) for source in (first, second)]
             # 周波数ごとに振幅の小さい方を採用し、同じ振幅なら1つ目を残す
             selected = np.where(np.abs(spectra[1]) < np.abs(spectra[0]), spectra[1], spectra[0])
             del spectra

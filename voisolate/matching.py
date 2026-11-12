@@ -224,9 +224,7 @@ class ReferenceIndex:
         features -= np.mean(features, axis=1, keepdims=True)
         return features
 
-    def search(
-        self, query: Audio, limit: int = 12, *, cancel_event: Event | None = None
-    ) -> list[ReferenceCandidate]:
+    def search(self, query: Audio, limit: int = 12, *, cancel_event: Event | None = None) -> list[ReferenceCandidate]:
         """
         入力の帯域特徴から、ファイルごとの似た区間を探す。
 

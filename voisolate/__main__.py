@@ -56,10 +56,35 @@ def _configure_logging() -> None:
 
     disable_progress_bars()
 
+
 MEDIA_EXTENSIONS = {
-    '.wav', '.wave', '.flac', '.mp3', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.aif', '.aiff', '.wma',
-    '.mp4', '.mkv', '.mka', '.webm', '.mov', '.avi', '.ts', '.m2ts', '.mts', '.mpg', '.mpeg', '.ac3',
-    '.eac3', '.dts', '.caf',
+    '.wav',
+    '.wave',
+    '.flac',
+    '.mp3',
+    '.m4a',
+    '.aac',
+    '.ogg',
+    '.oga',
+    '.opus',
+    '.aif',
+    '.aiff',
+    '.wma',
+    '.mp4',
+    '.mkv',
+    '.mka',
+    '.webm',
+    '.mov',
+    '.avi',
+    '.ts',
+    '.m2ts',
+    '.mts',
+    '.mpg',
+    '.mpeg',
+    '.ac3',
+    '.eac3',
+    '.dts',
+    '.caf',
 }
 
 
@@ -353,9 +378,13 @@ def _expand_references(paths: Iterable[Path], inputs: set[Path]) -> list[Path]:
             resolved = candidate.resolve()
             if resolved in inputs or resolved in seen:
                 continue
-            if any(candidate.exists() and input_path.exists() and candidate.samefile(input_path) for input_path in inputs):
+            if any(
+                candidate.exists() and input_path.exists() and candidate.samefile(input_path) for input_path in inputs
+            ):
                 continue
-            if any(candidate.exists() and existing.exists() and candidate.samefile(existing) for existing in references):
+            if any(
+                candidate.exists() and existing.exists() and candidate.samefile(existing) for existing in references
+            ):
                 continue
             seen.add(resolved)
             references.append(resolved)
@@ -366,7 +395,10 @@ def _expected_outputs(input_path: Path, mode: SeparationMode, stem: Stem, output
     if mode is SeparationMode.Subtract:
         return [output_path_for(input_path, mode, Stem.Vocals, output_dir)]
     if stem is Stem.Both:
-        return [output_path_for(input_path, mode, Stem.Vocals, output_dir), output_path_for(input_path, mode, Stem.Inst, output_dir)]
+        return [
+            output_path_for(input_path, mode, Stem.Vocals, output_dir),
+            output_path_for(input_path, mode, Stem.Inst, output_dir),
+        ]
     return [output_path_for(input_path, mode, stem, output_dir)]
 
 
@@ -389,19 +421,78 @@ def _print_resume_hint(input_path: Path, mode: SeparationMode, output_dir: Path 
 
 @app.command(help='Extract vocals from files or folders and save them as tagged 24-bit FLAC files next to the inputs.')
 def main(
-    input_paths: Annotated[list[Path], typer.Option('--input', '-i', help='Audio file or folder to process. Repeatable. Folders are scanned one level deep; files already produced by Voisolate are skipped.', exists=True, readable=True)],
-    mode: Annotated[SeparationMode, typer.Option('--mode', '-m', help=(
+    input_paths: Annotated[
+        list[Path],
+        typer.Option(
+            '--input',
+            '-i',
+            help='Audio file or folder to process. Repeatable. Folders are scanned one level deep; files already produced by Voisolate are skipped.',
+            exists=True,
+            readable=True,
+        ),
+    ],
+    mode: Annotated[
+        SeparationMode,
+        typer.Option(
+            '--mode',
+            '-m',
+            help=(
                 'ensemble (default): source separation + noise suppression, i.e. run Big Beta 7 and Bleed Suppressor on the same input and combine their outputs to extract vocals as cleanly as possible. '
                 'separate: Big Beta 7 only, faster. denoise: Bleed Suppressor only, for clear speech with some noise or bleed. '
                 'subtract: cancel the matched --reference audio only, without any model.'
-            ),)] = SeparationMode.Ensemble,
-    references: Annotated[list[Path] | None, typer.Option('--reference', '-r', help='Original recording of music or program audio that may play inside the input and should be cancelled before the models run. File or folder, repeatable. Optional for model modes, required for subtract.', exists=True, readable=True)] = None,
-    stem: Annotated[Stem, typer.Option('--stem', help='What to save: vocals only (default), inst (the input minus the extracted vocals), or both.')] = Stem.Vocals,
-    force: Annotated[bool, typer.Option('--force', '-f', help='Regenerate outputs that already exist from the original audio.')] = False,
-    reprocess: Annotated[bool, typer.Option('--reprocess', help='Also accept files Voisolate already produced as inputs and apply the mode again, saving a new file next to them.')] = False,
-    keep_intermediate: Annotated[bool, typer.Option('--keep-intermediate', help='Also save the audio after each stage (subtract, separate, denoise) next to the final output.')] = False,
-    match_input_format: Annotated[bool, typer.Option('--match-input-format', help='Convert the output back to the input sample rate and channel count (audio lost in processing is not recovered).')] = False,
-    output: Annotated[Path | None, typer.Option('--output', '-o', help='Folder for all outputs. Default: next to each input file.', file_okay=False, dir_okay=True)] = None,
+            ),
+        ),
+    ] = SeparationMode.Ensemble,
+    references: Annotated[
+        list[Path] | None,
+        typer.Option(
+            '--reference',
+            '-r',
+            help='Original recording of music or program audio that may play inside the input and should be cancelled before the models run. File or folder, repeatable. Optional for model modes, required for subtract.',
+            exists=True,
+            readable=True,
+        ),
+    ] = None,
+    stem: Annotated[
+        Stem,
+        typer.Option(
+            '--stem', help='What to save: vocals only (default), inst (the input minus the extracted vocals), or both.'
+        ),
+    ] = Stem.Vocals,
+    force: Annotated[
+        bool, typer.Option('--force', '-f', help='Regenerate outputs that already exist from the original audio.')
+    ] = False,
+    reprocess: Annotated[
+        bool,
+        typer.Option(
+            '--reprocess',
+            help='Also accept files Voisolate already produced as inputs and apply the mode again, saving a new file next to them.',
+        ),
+    ] = False,
+    keep_intermediate: Annotated[
+        bool,
+        typer.Option(
+            '--keep-intermediate',
+            help='Also save the audio after each stage (subtract, separate, denoise) next to the final output.',
+        ),
+    ] = False,
+    match_input_format: Annotated[
+        bool,
+        typer.Option(
+            '--match-input-format',
+            help='Convert the output back to the input sample rate and channel count (audio lost in processing is not recovered).',
+        ),
+    ] = False,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            '--output',
+            '-o',
+            help='Folder for all outputs. Default: next to each input file.',
+            file_okay=False,
+            dir_okay=True,
+        ),
+    ] = None,
 ) -> None:
     """
     音声ファイルまたはフォルダから声を抽出し、専用タグ付きの 24-bit FLAC へ保存する。
@@ -431,7 +522,14 @@ def main(
         raise typer.Exit(1)
     input_set = set(inputs)
     reference_paths = _expand_references(references or (), input_set)
-    if references and any(path.is_dir() and not any(child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS and child.resolve() not in input_set for child in path.iterdir()) for path in references):
+    if references and any(
+        path.is_dir()
+        and not any(
+            child.is_file() and child.suffix.lower() in MEDIA_EXTENSIONS and child.resolve() not in input_set
+            for child in path.iterdir()
+        )
+        for path in references
+    ):
         console.print('[red]No audio or video files were found directly in the reference folder.[/red]')
         raise typer.Exit(1)
     if mode is SeparationMode.Subtract and not reference_paths:

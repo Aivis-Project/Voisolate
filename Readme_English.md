@@ -190,8 +190,10 @@ Updates with a `step` describe work within a stage, so completing a step does no
 ```python
 from voisolate import ProgressUpdate, Separator
 
+
 def report(update: ProgressUpdate) -> None:
     print(update.stage, update.step, update.completed, update.total, update.unit, update.status)
+
 
 with Separator(references=['music.wav'], on_progress_detail=report) as separator:
     result = separator.separate_file('recording.wav')
