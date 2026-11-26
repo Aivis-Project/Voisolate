@@ -39,7 +39,8 @@ Apple Silicon では注意機構の作業領域を抑えるためにモデルの
 `pip install` で入れる場合、Linux の PyTorch は CUDA 同梱ですが、Windows は CPU 版が入るので、先に [PyTorch の案内](https://pytorch.org/get-started/locally/) に従って CUDA 版を入れてください。  
 PyTorch は 2.8.0 以降に対応し、上限は設けていません (Apple Silicon では audio-separator 0.47 以降が 2.13 以降を要求します)。
 
-分離モデルは初回の利用時に取得し、ホームディレクトリの `.cache/audio-separator/` に保存します。  
+分離モデルは初回の利用時に取得し、デフォルトでは `~/.cache/voisolate/` (`XDG_CACHE_HOME` 設定時は `$XDG_CACHE_HOME/voisolate/`) に保存します。  
+保存先は環境変数 `VOISOLATE_CACHE_DIR` 、CLI の `--cache-dir` 、または Python API の `cache_dir` 引数で変更できます。  
 処理中は音声を一時的な float32 WAV へ保存するため、入力の長さに応じたディスク空き容量が必要です。  
 RAM の使用量は入力の長さに比例しないため、2時間を超える音声も 24GB 程度のマシンで処理できます。
 

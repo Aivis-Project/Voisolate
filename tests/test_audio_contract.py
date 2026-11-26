@@ -1,6 +1,7 @@
 # pyright: reportPrivateUsage=false
 import errno
 import logging
+import os
 import shutil
 import threading
 from concurrent.futures import CancelledError
@@ -1347,3 +1348,143 @@ def test_resample_file_matches_requested_length(tmp_path: Path, frames: int) -> 
         target = tmp_path / f'out{adjust}.wav'
         _resample_file(source, target, 44100, expected + adjust)
         assert sf.info(target).frames == expected + adjust
+
+
+def test_resolve_cache_dir_follows_argument_env_xdg_and_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """キャッシュフォルダの解決は引数、環境変数、XDG_CACHE_HOME、既定の順に優先する。"""
+
+    monkeypatch.delenv('VOISOLATE_CACHE_DIR', raising=False)
+    monkeypatch.delenv('XDG_CACHE_HOME', raising=False)
+    assert roformer.resolve_cache_dir() == Path.home() / '.cache' / 'voisolate'
+
+    xdg_dir = tmp_path / 'xdg'
+    monkeypatch.setenv('XDG_CACHE_HOME', str(xdg_dir))
+    assert roformer.resolve_cache_dir() == xdg_dir / 'voisolate'
+
+    env_dir = tmp_path / 'env-cache'
+    monkeypatch.setenv('VOISOLATE_CACHE_DIR', str(env_dir))
+    assert roformer.resolve_cache_dir() == env_dir
+
+    explicit_dir = tmp_path / 'explicit-cache'
+    assert roformer.resolve_cache_dir(explicit_dir) == explicit_dir
+
+
+def test_prepare_local_model_files_downloads_directly_into_cache_dir(tmp_path: Path) -> None:
+    """Big Beta 7 の取得は指定キャッシュフォルダ内の一時領域へ直接落とし、完了後に目的のファイル名へ配置する。"""
+
+    cache_dir = tmp_path / 'voisolate-cache'
+    model = roformer.RoformerSeparator.__new__(roformer.RoformerSeparator)
+    model._config = roformer.ROFORMER_MODE_CONFIGS['separate']
+    model._cache_dir = cache_dir
+
+    received_calls: list[tuple[str, str, Path]] = []
+
+    def fake_download(*, repo_id: str, filename: str, local_dir: str) -> str:
+        local_dir_path = Path(local_dir)
+        received_calls.append((repo_id, filename, local_dir_path))
+        downloaded = local_dir_path / filename
+        downloaded.write_bytes(f'payload:{filename}'.encode())
+        return str(downloaded)
+
+    with patch('voisolate.roformer.hf_hub_download', side_effect=fake_download):
+        model._prepare_local_model_files()
+        # 2回目は配置済みのファイルを再利用し、再取得しない
+        model._prepare_local_model_files()
+
+    assert len(received_calls) == 2
+    assert all(local_dir.parent == cache_dir for _, _, local_dir in received_calls)
+    assert (cache_dir / roformer.BIG_BETA7_MODEL_FILENAME).read_bytes() == b'payload:big_beta7.ckpt'
+    assert (cache_dir / roformer.BIG_BETA7_CONFIG_FILENAME).read_bytes() == b'payload:big_beta7.yaml'
+    # ロックファイル以外のファイルと一時ディレクトリが残らないことを確認する
+    non_lock_entries = [path.name for path in cache_dir.iterdir() if not path.name.endswith('.lock')]
+    assert sorted(non_lock_entries) == sorted([roformer.BIG_BETA7_MODEL_FILENAME, roformer.BIG_BETA7_CONFIG_FILENAME])
+
+
+def test_prepare_local_model_files_serializes_concurrent_downloads(tmp_path: Path) -> None:
+    """同じ空のキャッシュフォルダへ同時にモデル準備が走っても、各ファイルのダウンロードは1回だけで済む。"""
+
+    cache_dir = tmp_path / 'shared-cache'
+    expected_sources = [source for source, _ in roformer.ROFORMER_MODE_CONFIGS['separate'].hugging_face_files]
+    started = Event()
+    release = Event()
+    download_calls: list[str] = []
+    call_lock = threading.Lock()
+
+    def fake_download(*, repo_id: str, filename: str, local_dir: str) -> str:
+        with call_lock:
+            download_calls.append(filename)
+        if filename == expected_sources[0]:
+            started.set()
+            assert release.wait(timeout=5.0)
+        downloaded = Path(local_dir) / filename
+        downloaded.write_bytes(f'payload:{repo_id}:{filename}'.encode())
+        return str(downloaded)
+
+    def run_prepare() -> None:
+        model = roformer.RoformerSeparator.__new__(roformer.RoformerSeparator)
+        model._config = roformer.ROFORMER_MODE_CONFIGS['separate']
+        model._cache_dir = cache_dir
+        model._prepare_local_model_files()
+
+    with patch('voisolate.roformer.hf_hub_download', side_effect=fake_download):
+        first = threading.Thread(target=run_prepare)
+        second = threading.Thread(target=run_prepare)
+        first.start()
+        assert started.wait(timeout=5.0)
+        second.start()
+        # 2本目がロック待ちに入る余裕を置いてから1本目のダウンロードを完了させる
+        threading.Event().wait(0.05)
+        release.set()
+        first.join(timeout=5.0)
+        second.join(timeout=5.0)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert sorted(download_calls) == sorted(expected_sources)
+
+
+def test_separator_and_cli_forward_cache_dir(tmp_path: Path) -> None:
+    """Python API と CLI の cache_dir 指定が内部の分離モデル初期化へそのまま伝播する。"""
+
+    input_path = tmp_path / 'input.wav'
+    output_dir = tmp_path / 'output'
+    cache_dir = tmp_path / 'custom-cache'
+    sf.write(input_path, np.linspace(-0.3, 0.3, 44100, dtype=np.float32), 44100, subtype='FLOAT')
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        with Separator(mode='separate', cache_dir=cache_dir) as separator:
+            separator.separate_file(input_path, output_dir=output_dir)
+        assert model.call_args.kwargs['cache_dir'] == cache_dir
+
+    with patch('voisolate.separator.RoformerSeparator') as model:
+        model.return_value.separate_file.side_effect = shutil.copyfile
+        result = CliRunner().invoke(
+            app,
+            ['-i', str(input_path), '-m', 'separate', '-o', str(output_dir), '-f', '--cache-dir', str(cache_dir)],
+        )
+        assert result.exit_code == 0, result.output
+        assert model.call_args.kwargs['cache_dir'] == cache_dir
+
+
+def test_without_audio_separator_model_dir_env_restores_env_and_lets_separator_use_model_file_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`AUDIO_SEPARATOR_MODEL_DIR` が未存在パスを指していても初期化中は退避され、終了後に元の値が復元される。"""
+
+    missing_env_dir = str(tmp_path / 'does-not-exist')
+    monkeypatch.setenv('AUDIO_SEPARATOR_MODEL_DIR', missing_env_dir)
+
+    with roformer._without_audio_separator_model_dir_env():
+        assert 'AUDIO_SEPARATOR_MODEL_DIR' not in os.environ
+        separator_class = roformer._load_separator_class()
+        separator = separator_class(
+            model_file_dir=str(tmp_path / 'expected-cache'),
+            output_dir=str(tmp_path / 'out'),
+            info_only=True,
+        )
+        assert Path(separator.model_file_dir) == tmp_path / 'expected-cache'
+
+    assert os.environ.get('AUDIO_SEPARATOR_MODEL_DIR') == missing_env_dir

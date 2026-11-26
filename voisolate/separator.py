@@ -314,16 +314,18 @@ class Separator:
         mode: SeparationMode | str = SeparationMode.Ensemble,
         references: Sequence[str | Path | ReferenceTracks] = (),
         is_aggressive: bool = False,
+        cache_dir: str | Path | None = None,
         on_progress: ProgressCallback | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
     ) -> None:
         """
-        処理方式、参照音源、進捗通知先を設定する。
+        処理方式、参照音源、キャッシュ先、進捗通知先を設定する。
 
         Args:
             mode (SeparationMode | str): 声の抽出に使う処理方式
             references (Sequence[str | Path | ReferenceTracks]): 先に減算する参照音源
             is_aggressive (bool): 参照音の除去を優先する強力モードを使うか
+            cache_dir (str | Path | None): 分離モデルの重みを保存するキャッシュフォルダ (省略時は環境変数 `VOISOLATE_CACHE_DIR` または既定値を使う)
             on_progress (ProgressCallback | None): 工程名と入力名を受け取る進捗通知先
             on_progress_detail (DetailedProgressCallback | None): 各工程の完了数と総数を受け取る詳細通知先
         """
@@ -336,6 +338,7 @@ class Separator:
         )
         self._on_progress_detail = on_progress_detail
         self._is_aggressive = is_aggressive
+        self._cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
         self._canceller = (
             Canceller(references, is_aggressive=is_aggressive, on_progress_detail=on_progress_detail)
             if references
@@ -844,13 +847,23 @@ class Separator:
         model = self._models.get(mode)
         if model is None:
             try:
-                model = RoformerSeparator(mode, Path(self._temporary.name), on_progress_detail=self._on_progress_detail)
+                model = RoformerSeparator(
+                    mode,
+                    Path(self._temporary.name),
+                    cache_dir=self._cache_dir,
+                    on_progress_detail=self._on_progress_detail,
+                )
             except RuntimeError as exception:
                 if 'out of memory' not in str(exception).casefold() or not self._models:
                     raise
                 for waiting in self._models.values():
                     waiting.move_to('cpu')
-                model = RoformerSeparator(mode, Path(self._temporary.name), on_progress_detail=self._on_progress_detail)
+                model = RoformerSeparator(
+                    mode,
+                    Path(self._temporary.name),
+                    cache_dir=self._cache_dir,
+                    on_progress_detail=self._on_progress_detail,
+                )
             self._models[mode] = model
         return model
 
@@ -1142,6 +1155,7 @@ def separate(
     is_aggressive: bool = False,
     should_match_input_format: bool = False,
     stem: Stem | str = Stem.Vocals,
+    cache_dir: str | Path | None = None,
 ) -> SeparationResult:
     """
     NumPy 波形を1回処理し、float32 の声とインストを返す。
@@ -1154,12 +1168,13 @@ def separate(
         is_aggressive (bool): 参照音の除去を優先する強力モードを使うか
         should_match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
         stem (Stem | str): 取得する音声の種類
+        cache_dir (str | Path | None): 分離モデルの重みを保存するキャッシュフォルダ (省略時は環境変数または既定値を使う)
 
     Returns:
         SeparationResult: float32 の声とインストを含む処理結果
     """
 
-    with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
+    with Separator(mode=mode, references=references, is_aggressive=is_aggressive, cache_dir=cache_dir) as separator:
         return separator.separate(audio, sample_rate, should_match_input_format=should_match_input_format, stem=stem)
 
 
@@ -1174,6 +1189,7 @@ def separate_file(
     should_match_input_format: bool = False,
     stem: Stem | str = Stem.Vocals,
     output_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
 ) -> SeparationResult:
     """
     音声ファイルを1回処理し、24-bit FLAC とタグを保存する。
@@ -1188,12 +1204,13 @@ def separate_file(
         should_match_input_format (bool): 入力のサンプレートとチャンネル数へ戻すか
         stem (Stem | str): 保存する音声の種類
         output_dir (str | Path | None): 出力先フォルダ (入力の隣へ保存する場合は None)
+        cache_dir (str | Path | None): 分離モデルの重みを保存するキャッシュフォルダ (省略時は環境変数または既定値を使う)
 
     Returns:
         SeparationResult: 保存先と処理情報 (波形は含まない)
     """
 
-    with Separator(mode=mode, references=references, is_aggressive=is_aggressive) as separator:
+    with Separator(mode=mode, references=references, is_aggressive=is_aggressive, cache_dir=cache_dir) as separator:
         return separator.separate_file(
             input_path,
             output_path,

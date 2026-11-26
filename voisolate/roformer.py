@@ -5,12 +5,14 @@ from __future__ import annotations
 import gc
 import inspect
 import logging
+import os
 import platform
-import shutil
 import sys
+import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator, Sized
+from collections.abc import Generator, Iterable, Iterator, Sized
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cache
@@ -18,7 +20,7 @@ from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import IO, TYPE_CHECKING, Any, Literal, cast
 
 import av
 import numpy as np
@@ -49,8 +51,124 @@ _MODEL_PROGRESS: ContextVar[tuple[RoformerMode, DetailedProgressCallback | None,
 )
 
 
-MODEL_FILE_DIR = Path.home() / '.cache' / 'audio-separator'
+CACHE_DIR_ENV_VAR = 'VOISOLATE_CACHE_DIR'
 OUTPUT_SAMPLE_RATE = 44100
+# audio-separator の Separator.__init__() 呼び出し中に環境変数を一時退避する際の競合を防ぐロック
+_AUDIO_SEPARATOR_ENV_LOCK = threading.Lock()
+
+# キャッシュファイル単位の待機ロックは OS ごとに別のモジュールで提供されるため、ロックと解放を OS ごとに定義する
+if sys.platform == 'win32':
+    import msvcrt
+
+    def _lock_cache_file_blocking(file: IO[bytes]) -> None:
+        """
+        キャッシュ用のロックファイルの先頭1バイトを、取得できるまで待機して排他ロックする。
+        `msvcrt.LK_LOCK` は 10秒でタイムアウトするため、非ブロッキングロックを短い間隔で再試行する。
+
+        Args:
+            file (IO[bytes]): ロックするファイル
+        """
+
+        while True:
+            file.seek(0)
+            try:
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                time.sleep(0.1)
+
+    def _unlock_cache_file(file: IO[bytes]) -> None:
+        """
+        _lock_cache_file_blocking() でロックしたファイルを解放する。
+
+        Args:
+            file (IO[bytes]): 解放するファイル
+        """
+
+        file.seek(0)
+        msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+
+else:
+    import fcntl
+
+    def _lock_cache_file_blocking(file: IO[bytes]) -> None:
+        """
+        キャッシュ用のロックファイル全体を、取得できるまで待機して排他ロックする。
+
+        Args:
+            file (IO[bytes]): ロックするファイル
+        """
+
+        fcntl.flock(file.fileno(), fcntl.LOCK_EX)
+
+    def _unlock_cache_file(file: IO[bytes]) -> None:
+        """
+        _lock_cache_file_blocking() でロックしたファイルを解放する。
+
+        Args:
+            file (IO[bytes]): 解放するファイル
+        """
+
+        fcntl.flock(file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _cache_file_lock(lock_path: Path) -> Generator[None]:
+    """
+    複数プロセス・スレッドが同じキャッシュファイルへ同時にダウンロードしないよう、ファイル単位で直列化する。
+    ロックファイル自体は削除せず残し、待機中の別プロセスとの inode 食い違いを防ぐ。
+
+    Args:
+        lock_path (Path): ロックに使うファイルのパス
+    """
+
+    with lock_path.open('a+b') as lock_file:
+        # Windows の msvcrt.locking() は空ファイルの先頭1バイトもロックできるが、サイズ0での挙動差を避けるため1バイト確保する
+        if lock_file.tell() == 0:
+            lock_file.write(b'\x00')
+            lock_file.flush()
+        _lock_cache_file_blocking(lock_file)
+        try:
+            yield
+        finally:
+            _unlock_cache_file(lock_file)
+
+
+@contextmanager
+def _without_audio_separator_model_dir_env() -> Generator[None]:
+    """`audio-separator` の `Separator.__init__()` が環境変数 `AUDIO_SEPARATOR_MODEL_DIR` で `model_file_dir` 引数を上書きする挙動を防ぐため、初期化の間だけ該当変数を一時退避する。"""
+
+    with _AUDIO_SEPARATOR_ENV_LOCK:
+        previous_value = os.environ.pop('AUDIO_SEPARATOR_MODEL_DIR', None)
+        try:
+            yield
+        finally:
+            if previous_value is not None:
+                os.environ['AUDIO_SEPARATOR_MODEL_DIR'] = previous_value
+
+
+def resolve_cache_dir(cache_dir: str | Path | None = None) -> Path:
+    """
+    分離モデルの重みを保存するキャッシュフォルダを解決する。
+    明示的な引数、環境変数 `VOISOLATE_CACHE_DIR`、既定の `$XDG_CACHE_HOME/voisolate` (未設定時は `~/.cache/voisolate`) の順に採用する。
+
+    Args:
+        cache_dir (str | Path | None): 明示的に指定するキャッシュフォルダ (省略時は環境変数または既定値を使う)
+
+    Returns:
+        Path: モデルキャッシュの保存先ディレクトリ
+    """
+
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    env_cache_dir = os.getenv(CACHE_DIR_ENV_VAR, '').strip()
+    if env_cache_dir != '':
+        return Path(env_cache_dir).expanduser()
+    xdg_cache_home = os.getenv('XDG_CACHE_HOME', '').strip()
+    base_cache_dir = Path(xdg_cache_home).expanduser() if xdg_cache_home != '' else Path.home() / '.cache'
+    return base_cache_dir / 'voisolate'
+
+
 NORMALIZATION_THRESHOLD = 0.9
 # Apple Silicon (MPS) の注意機構はチャンク長の2乗の作業領域を実際に確保するため、既定の12秒のチャンクでは 13GB を超える
 ## 5.1秒 (512フレーム) なら 2.2GB に収まり、出力の差は既定比で約 -40dB にとどまる (CUDA は省メモリの注意機構が使えるので既定のまま)
@@ -307,6 +425,7 @@ class RoformerSeparator:
         mode: Literal['separate', 'denoise'],
         output_dir: Path,
         *,
+        cache_dir: str | Path | None = None,
         on_progress_detail: DetailedProgressCallback | None = None,
     ) -> None:
         """
@@ -315,6 +434,7 @@ class RoformerSeparator:
         Args:
             mode (Literal['separate', 'denoise']): Big Beta 7 または Bleed Suppressor の選択
             output_dir (Path): モデルが作る一時音声の保存先
+            cache_dir (str | Path | None): モデルの重みを保存するキャッシュフォルダ (省略時は環境変数または既定値を使う)
             on_progress_detail (DetailedProgressCallback | None): モデルのロードと推論の完了数を受け取る通知先
 
         Raises:
@@ -326,6 +446,8 @@ class RoformerSeparator:
         self._on_progress_detail = on_progress_detail
         # モデルの取得元と出力ステムを、初期化と separate_file() で共有する
         self._config = ROFORMER_MODE_CONFIGS[mode]
+        # モデルの重みの取得先と読み込み先を同じキャッシュフォルダにそろえる
+        self._cache_dir = resolve_cache_dir(cache_dir)
         # 推論中の入力変換と生成音声を置き、separate_file() の終了時に回収する
         self.output_dir = output_dir
         # 入力ごとの separate_file() で使い、release() で参照を外す分離器
@@ -348,19 +470,21 @@ class RoformerSeparator:
         if self._segment_size is not None:
             mdxc_params.update(segment_size=self._segment_size, override_model_segment_size=True)
         # モデルのサンプルレートと音量補正をそろえ、後段では同じ振幅のまま保存する
-        separator = separator_class(
-            model_file_dir=str(MODEL_FILE_DIR),
-            output_dir=str(output_dir),
-            output_format='WAV',
-            normalization_threshold=NORMALIZATION_THRESHOLD,
-            amplification_threshold=AMPLIFICATION_THRESHOLD,
-            output_single_stem=self._config.output_stem,
-            sample_rate=OUTPUT_SAMPLE_RATE,
-            use_soundfile=True,
-            mdxc_params=mdxc_params,
-            # 工程ごとの INFO ログは量が多いので、警告以上だけを audio_separator ロガーへ流す
-            log_level=logging.WARNING,
-        )
+        ## audio-separator は環境変数 AUDIO_SEPARATOR_MODEL_DIR があると model_file_dir 引数を無視するため、初期化の間だけ一時退避する
+        with _without_audio_separator_model_dir_env():
+            separator = separator_class(
+                model_file_dir=str(self._cache_dir),
+                output_dir=str(output_dir),
+                output_format='WAV',
+                normalization_threshold=NORMALIZATION_THRESHOLD,
+                amplification_threshold=AMPLIFICATION_THRESHOLD,
+                output_single_stem=self._config.output_stem,
+                sample_rate=OUTPUT_SAMPLE_RATE,
+                use_soundfile=True,
+                mdxc_params=mdxc_params,
+                # 工程ごとの INFO ログは量が多いので、警告以上だけを audio_separator ロガーへ流す
+                log_level=logging.WARNING,
+            )
         report_progress(on_progress_detail, ProgressUpdate(mode, detail='Load model'))
         # audio-separator はモデルの読み込みに失敗すると理由をログに書いて sys.exit(1) するので、
         ## ログを捕まえて理由を持った例外に変え、GPU メモリ不足の退避と再試行や利用側の後始末ができるようにする
@@ -713,7 +837,7 @@ class RoformerSeparator:
         mdxc_separator.tqdm = track_chunks
 
     def _prepare_local_model_files(self) -> None:
-        """Big Beta 7 の本体と設定を共有キャッシュへ配置する。"""
+        """Big Beta 7 の本体と設定をキャッシュフォルダへ直接配置する。"""
 
         if len(self._config.hugging_face_files) == 0:
             return
@@ -721,15 +845,27 @@ class RoformerSeparator:
         if repository is None:
             raise RuntimeError('A Hugging Face repository is required for this model.')
 
-        MODEL_FILE_DIR.mkdir(parents=True, exist_ok=True)
-        for source_filename, local_filename in self._config.hugging_face_files:
-            target_path = MODEL_FILE_DIR / local_filename
-            if target_path.is_file() is True:
-                continue
-            downloaded_path = Path(hf_hub_download(repo_id=repository, filename=source_filename))
-            temporary_path = target_path.with_suffix(f'{target_path.suffix}.part')
-            shutil.copyfile(downloaded_path, temporary_path)
-            temporary_path.replace(target_path)
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        missing_files = [
+            (source_filename, self._cache_dir / local_filename)
+            for source_filename, local_filename in self._config.hugging_face_files
+            if (self._cache_dir / local_filename).is_file() is False
+        ]
+        if len(missing_files) == 0:
+            return
+        # local_dir をキャッシュフォルダ内の一時領域へ向けて取得し、完了後に同一ファイルシステム上でリネームする
+        ## Hugging Face の共有キャッシュへ二重保存せず、取得途中の不完全なファイルや補助メタデータも終了時に片付ける
+        ## 複数プロセスが同じ空キャッシュへ同時起動した際の重複ダウンロードを防ぐため、ファイル単位の待機ロック後に存在を再確認する
+        for source_filename, target_path in missing_files:
+            lock_path = self._cache_dir / f'.{target_path.name}.lock'
+            with _cache_file_lock(lock_path):
+                if target_path.is_file() is True:
+                    continue
+                with TemporaryDirectory(prefix='.voisolate-download-', dir=self._cache_dir) as download_dir:
+                    downloaded_path = Path(
+                        hf_hub_download(repo_id=repository, filename=source_filename, local_dir=download_dir)
+                    )
+                    downloaded_path.replace(target_path)
 
     @staticmethod
     def _input_scale(source_path: Path) -> float:

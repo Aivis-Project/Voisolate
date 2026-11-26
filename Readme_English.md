@@ -37,7 +37,7 @@ With `pip install`, the PyTorch wheel for Linux bundles CUDA, but the Windows wh
 PyTorch 2.8.0 or later is supported with no upper bound (on Apple Silicon, audio-separator 0.47 and later require 2.13 or later).  
 On Apple Silicon (MPS) the models run on 5-second chunks to keep the attention working memory small (the output differs from the default by about -40dB).
 
-The separation models are downloaded on first use into `~/.cache/audio-separator/`.  
+The separation models are downloaded on first use into `~/.cache/voisolate/` (or `$XDG_CACHE_HOME/voisolate/` when `XDG_CACHE_HOME` is set). You can override the cache location with `VOISOLATE_CACHE_DIR`, the CLI `--cache-dir` option, or the Python API `cache_dir` argument.  
 Audio is written to temporary float32 WAV files during processing, so free disk space proportional to the input length is required.  
 RAM usage does not grow with the input length, so recordings longer than two hours can be processed on a machine with about 24GB of RAM.
 

@@ -492,6 +492,15 @@ def main(
             dir_okay=True,
         ),
     ] = None,
+    cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            '--cache-dir',
+            help='Folder for cached model weights. Default: VOISOLATE_CACHE_DIR or ~/.cache/voisolate.',
+            file_okay=False,
+            dir_okay=True,
+        ),
+    ] = None,
 ) -> None:
     """
     音声ファイルまたはフォルダから声を抽出し、専用タグ付きの 24-bit FLAC へ保存する。
@@ -506,6 +515,7 @@ def main(
         keep_intermediate (bool): 各工程の音声も保存するか
         match_input_format (bool): 入力のサンプルレートとチャンネル数へ戻すか
         output (Path | None): すべての出力を保存するフォルダ
+        cache_dir (Path | None): 分離モデルの重みを保存するキャッシュフォルダ
     """
 
     if mode is SeparationMode.Subtract and not references:
@@ -551,7 +561,12 @@ def main(
     progress = CLIProgress(mode, stem, len(reference_paths), len(inputs))
 
     with progress.live if console.is_terminal else nullcontext():
-        with Separator(mode=mode, references=reference_paths, on_progress_detail=progress.update) as separator:
+        with Separator(
+            mode=mode,
+            references=reference_paths,
+            cache_dir=cache_dir,
+            on_progress_detail=progress.update,
+        ) as separator:
             for index, input_path in enumerate(inputs, 1):
                 progress.start_file(input_path, index)
                 if is_processed_audio(input_path) and not reprocess:
