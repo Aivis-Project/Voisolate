@@ -6,26 +6,24 @@
 [![PyPI](https://img.shields.io/pypi/v/voisolate?color=blue)](https://pypi.org/project/voisolate/)
 [![Python](https://img.shields.io/pypi/pyversions/voisolate)](https://pypi.org/project/voisolate/)
 [![ci](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml/badge.svg)](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](License.txt)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/License.txt)
 
-<img src="assets/overview-en.png" alt="Voisolate Two-Stage Hybrid Architecture for TTS/ASR Dataset Preprocessing and High-Quality Vocal/Instrumental Separation" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/overview-en.png" alt="Voisolate Two-Stage Hybrid Architecture for TTS/ASR Dataset Preprocessing and High-Quality Vocal/Instrumental Separation" width="840"><br>
 
 > [!TIP]  
-> **🇯🇵 日本語版 README はこちら: [Readme_Japanese.md](Readme_Japanese.md)**
+> **🇯🇵 日本語版 README はこちら: [Readme_Japanese.md](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/Readme_Japanese.md)**
 
 **A Python library and CLI built primarily as a high-purity speech preprocessing pipeline for TTS / ASR datasets, and equally capable as a standalone Mel-Band Roformer frontend for vocal extraction and instrumental creation.**
 
+- **Primary use case: TTS / ASR dataset preprocessing**
+  - When voice recordings contain noisy background music or songs and you have the candidate BGM or song files on hand, drop them into a folder and pass `-r / --reference`. Unused tracks can stay in the folder; Voisolate indexes and matches only what actually plays.
+  - Matched tracks are canceled via phase inversion before neural separation, separator-attenuated vocal levels are restored to their natural scale, and remaining compression residue together with unmatched BGM spans and sound effects (SFX) are cleaned up by a parallel **Mel-Band Roformer** ensemble.
+- **Secondary use cases: vocal extraction, instrumental creation, and BGM isolation**
+  - Without reference audio, Voisolate works out of the box as a Mel-Band Roformer frontend to extract vocals from songs or remove vocals to create clean instrumentals (`--stem inst` / `--stem both`).
+  - If you have an isolated voice/vocal track and a mixed recording with BGM, passing the voice track to `-r` with `-m subtract` cancels the voice and isolates the BGM alone.
+
 > [!NOTE]  
 > Voisolate is not an officially supported Aivis Project product.
-
-> [!IMPORTANT]  
-> **Two-Stage Preprocessing for Noisy Voice Data, Plus Standalone Music Stem Separation**  
-> - **Primary use case: TTS / ASR dataset preprocessing**
->   - When voice recordings contain noisy background music or songs and you have the candidate BGM or song files on hand, drop them into a folder and pass `-r / --reference`. Unused tracks can stay in the folder; Voisolate indexes and matches only what actually plays.
->   - Matched tracks are canceled via phase inversion before neural separation, separator-attenuated vocal levels are restored to their natural scale, and remaining compression residue together with unmatched BGM spans and sound effects (SFX) are cleaned up by a parallel **Mel-Band Roformer** ensemble.
-> - **Secondary use cases: vocal extraction, instrumental creation, and BGM isolation**
->   - Without reference audio, Voisolate works out of the box as a Mel-Band Roformer frontend to extract vocals from songs or remove vocals to create clean instrumentals (`--stem inst` / `--stem both`).
->   - If you have an isolated voice/vocal track and a mixed recording with BGM, passing the voice track to `-r` with `-m subtract` cancels the voice and isolates the BGM alone.
 
 - [Why Voisolate?](#why-voisolate)
 - [Use Cases](#use-cases)
@@ -77,7 +75,7 @@ In cases where you possess both a clean voice-only (or vocal-only) recording and
 
 ### Stage 1: Automatic Reference Matching & Adaptive Subtraction
 
-<img src="assets/reference-subtraction-en.png" alt="Stage 1: Candidate BGM and song folder indexing, sub-sample phase cancellation on matched spans, and clean hand-off of unmatched spans and SFX to Stage 2" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/reference-subtraction-en.png" alt="Stage 1: Candidate BGM and song folder indexing, sub-sample phase cancellation on matched spans, and clean hand-off of unmatched spans and SFX to Stage 2" width="840"><br>
 
 1. **Fast Candidate Indexing**
    - Voisolate extracts compact 20 Hz band features from every file in your `--reference` paths.
@@ -90,7 +88,7 @@ In cases where you possess both a clean voice-only (or vocal-only) recording and
 
 ### Stage 2: Parallel Mel-Band Roformer Ensemble, Level Restoration & Streaming
 
-<img src="assets/roformer-ensemble-en.png" alt="Stage 2: Parallel Big Beta 7 and Bleed Suppressor combined via min_fft with automatic level restoration, constant RAM streaming, and stem outputs" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/roformer-ensemble-en.png" alt="Stage 2: Parallel Big Beta 7 and Bleed Suppressor combined via min_fft with automatic level restoration, constant RAM streaming, and stem outputs" width="840"><br>
 
 - **No Serial Stacking Artifacts**
   - Chaining multiple separation models one after another multiplies high-frequency loss.
@@ -341,4 +339,4 @@ Synthetic data generation and evaluation scripts live under `evaluation/`.
 
 ## License
 
-[MIT License](License.txt)
+[MIT License](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/License.txt)

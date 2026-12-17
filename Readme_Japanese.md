@@ -6,36 +6,52 @@
 [![PyPI](https://img.shields.io/pypi/v/voisolate?color=blue)](https://pypi.org/project/voisolate/)
 [![Python](https://img.shields.io/pypi/pyversions/voisolate)](https://pypi.org/project/voisolate/)
 [![ci](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml/badge.svg)](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](License.txt)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/License.txt)
 
-<img src="assets/overview-ja.png" alt="Voisolate の2段ハイブリッド構成: TTS / ASR データセット前処理パイプラインと高品質ボーカル・インスト分離" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/overview-ja.png" alt="Voisolate の2段ハイブリッド構成: TTS / ASR データセット前処理パイプラインと高品質ボーカル・インスト分離" width="840"><br>
 
 > [!TIP]  
-> **🌐 English version is available: [Readme.md](Readme.md)**
+> **🌐 English version is available: [Readme.md](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/Readme.md)**
 
 **BGM や楽曲などの背景ノイズを含むボイスデータから学習用のクリアな声を抽出する TTS / ASR データセット前処理パイプラインを主用途としつつ、単体で既存楽曲のボーカル抽出・ボーカル除去（インスト作成）にも利用できる Python ライブラリ・CLI です。**
+
+- **主な用途: TTS / ASR データセット前処理**
+  - 背後に BGM や楽曲が流れているボイスデータに対し、該当しそうな BGM・楽曲の音源をフォルダに入れて `-r / --reference` で参照させるだけで処理できます。  
+    未使用の曲がフォルダに含まれていても、自動で照合して必要な区間だけを処理します。
+  - 一致した BGM・楽曲は逆位相で事前に大きく打ち消し、残った圧縮ノイズや未参照区間の背景音楽・効果音（SE）を **Mel-Band Roformer** の並列アンサンブルで除去します。  
+    分離処理で低下した音量も元のスケールへ自動補正します。
+- **応用用途: ボーカル抽出・インスト作成・BGM 抽出**
+  - 参照音源を使わない場合でも、Mel-Band Roformer の単体フロントエンドとして既存楽曲からのボーカル抽出やボーカル除去（インスト作成、`--stem inst` / `--stem both`）に利用できます。
+  - 声のみの音源と「その声＋BGM の混合データ」がある場合は、声のみの音源を `-r` に指定して `-m subtract` を実行することで、声を打ち消して BGM だけを抽出することもできます。
 
 > [!NOTE]  
 > Voisolate は Aivis Project の公式サポート対象ではありません。
 
-> [!IMPORTANT]  
-> **TTS / ASR データセット構築のための2段構えの前処理と、高品質な音源分離フロントエンド**  
-> - **主な用途: TTS / ASR データセット前処理**
->   - 背後に BGM や楽曲が流れているボイスデータに対し、該当しそうな BGM・楽曲の音源をフォルダに入れて `-r / --reference` で参照させるだけで処理できます。  
->     未使用の曲がフォルダに含まれていても、自動で照合して必要な区間だけを処理します。
->   - 一致した BGM・楽曲は逆位相で事前に大きく打ち消し、残った圧縮ノイズや未参照区間の背景音楽・効果音（SE）を **Mel-Band Roformer** の並列アンサンブルで除去します。  
->     分離処理で低下した音量も元のスケールへ自動補正します。
-> - **応用用途: ボーカル抽出・インスト作成・BGM 抽出**
->   - 参照音源を使わない場合でも、Mel-Band Roformer の単体フロントエンドとして既存楽曲からのボーカル抽出やボーカル除去（インスト作成、`--stem inst` / `--stem both`）に利用できます。
->   - 声のみの音源と「その声＋BGM の混合データ」がある場合は、声のみの音源を `-r` に指定して `-m subtract` を実行することで、声を打ち消して BGM だけを抽出することもできます。
-
 - [なぜ Voisolate なのか](#なぜ-voisolate-なのか)
 - [主な用途と応用](#主な用途と応用)
+  - [1. TTS / ASR データセット前処理パイプライン（メイン用途）](#1-tts--asr-データセット前処理パイプラインメイン用途)
+  - [2. 既存楽曲からのボーカル抽出・ボーカル除去（インスト作成）](#2-既存楽曲からのボーカル抽出ボーカル除去インスト作成)
+  - [3. 声のみの音源を参照した混合データからの BGM 抽出](#3-声のみの音源を参照した混合データからの-bgm-抽出)
 - [仕組み](#仕組み)
+  - [第1段: 全自動リファレンスマッチングと逆位相減算](#第1段-全自動リファレンスマッチングと逆位相減算)
+  - [第2段: Mel-Band Roformer 並列アンサンブル・自動音量復元・長尺ストリーミング](#第2段-mel-band-roformer-並列アンサンブル自動音量復元長尺ストリーミング)
 - [インストール](#インストール)
+  - [PyPI からインストールする場合](#pypi-からインストールする場合)
+  - [リポジトリから実行する場合](#リポジトリから実行する場合)
 - [CLI の使い方](#cli-の使い方)
+  - [処理モード (`-m / --mode`)](#処理モード--m----mode)
+  - [入出力と保存形式](#入出力と保存形式)
+    - [対応メディア形式](#対応メディア形式)
+    - [24-bit FLAC 出力](#24-bit-flac-出力)
+    - [サンプルレートとチャンネル数](#サンプルレートとチャンネル数)
+    - [出力ファイル名の規則](#出力ファイル名の規則)
 - [参照音源の選び方](#参照音源の選び方)
 - [Python API](#python-api)
+  - [単一ファイルの前処理・抽出 (`separate_file`)](#単一ファイルの前処理抽出-separate_file)
+  - [モデルと参照特徴量を保持したデータセット一括処理・ステム分離 (`Separator`)](#モデルと参照特徴量を保持したデータセット一括処理ステム分離-separator)
+  - [NumPy 配列のインメモリ処理 (`separate`)](#numpy-配列のインメモリ処理-separate)
+  - [参照音源の波形減算だけを行う場合 (`Canceller`・`ReferenceTracks`)](#参照音源の波形減算だけを行う場合-cancellerreferencetracks)
+  - [出力パスの解決と専用タグの読み取り](#出力パスの解決と専用タグの読み取り)
 - [開発](#開発)
 - [ライセンス](#ライセンス)
 
@@ -86,7 +102,7 @@
 
 ### 第1段: 全自動リファレンスマッチングと逆位相減算
 
-<img src="assets/reference-subtraction-ja.png" alt="第1段: 候補 BGM・楽曲フォルダの高速検索、一致区間の逆位相減算、未参照区間・効果音の第2段への引き渡し" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/reference-subtraction-ja.png" alt="第1段: 候補 BGM・楽曲フォルダの高速検索、一致区間の逆位相減算、未参照区間・効果音の第2段への引き渡し" width="840"><br>
 
 1. **軽量な特徴量による高速候補検索**
    - `--reference` に渡された全ファイルから 20Hz のコンパクトな帯域特徴量を抽出して照合します。  
@@ -99,7 +115,7 @@
 
 ### 第2段: Mel-Band Roformer 並列アンサンブル・自動音量復元・長尺ストリーミング
 
-<img src="assets/roformer-ensemble-ja.png" alt="第2段: Big Beta 7 と Bleed Suppressor の並列 min_fft 合成、自動音量スケール復元、長尺ストリーミングとステム出力" width="840"><br>
+<img src="https://raw.githubusercontent.com/Aivis-Project/Voisolate/refs/heads/master/assets/roformer-ensemble-ja.png" alt="第2段: Big Beta 7 と Bleed Suppressor の並列 min_fft 合成、自動音量スケール復元、長尺ストリーミングとステム出力" width="840"><br>
 
 - **並列 `min_fft` 合成による声質劣化の回避**
   - 同じ入力波形を **Big Beta 7** と **Bleed Suppressor** の両方へ並列に渡し、短時間フーリエ変換（STFT）の各時間・周波数ビンで小さい振幅を採用する `min_fft` で統合します。  
@@ -366,4 +382,4 @@ uv run voisolate --help
 
 ## ライセンス
 
-[MIT License](License.txt)
+[MIT License](https://github.com/Aivis-Project/Voisolate/blob/refs/heads/master/License.txt)
