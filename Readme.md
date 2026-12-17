@@ -25,7 +25,7 @@
 > [!NOTE]  
 > Voisolate is not an officially supported Aivis Project product.
 
-- [Why Voisolate?](#why-voisolate)
+- [Overview & Key Features](#overview--key-features)
 - [Use Cases](#use-cases)
 - [How It Works](#how-it-works)
 - [Installation](#installation)
@@ -35,7 +35,7 @@
 - [Development](#development)
 - [License](#license)
 
-## Why Voisolate?
+## Overview & Key Features
 
 **Neural vocal separation models alone face a hard ceiling when preparing speech datasets from voice recordings mixed with loud BGM, vocal songs, and sound effects.**
 
