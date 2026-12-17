@@ -1,6 +1,6 @@
 [project]
 name = "voisolate"
-version = "0.0.0"
+version = "1.0.0"
 description = "Voisolate: Crystal-clear voice isolation via reference cancellation and Mel-Band Roformer"
 readme = "Readme.md"
 license = "MIT"
