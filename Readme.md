@@ -1,6 +1,8 @@
 <!-- omit in toc -->
 # Voisolate
 
+**Crystal-clear voice isolation via reference cancellation and Mel-Band Roformer.**
+
 [![PyPI](https://img.shields.io/pypi/v/voisolate?color=blue)](https://pypi.org/project/voisolate/)
 [![Python](https://img.shields.io/pypi/pyversions/voisolate)](https://pypi.org/project/voisolate/)
 [![ci](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml/badge.svg)](https://github.com/Aivis-Project/Voisolate/actions/workflows/ci.yml)
@@ -18,8 +20,12 @@
 
 > [!IMPORTANT]  
 > **Two-Stage Preprocessing for Noisy Voice Data, Plus Standalone Music Stem Separation**  
-> - **Primary use case (TTS / ASR dataset preprocessing)**: When voice recordings contain noisy background music or songs and you have the candidate BGM or song files on hand, drop them into a folder (unused tracks included) and pass `-r / --reference`. Voisolate automatically identifies matching tracks, cancels them via phase inversion before neural separation, automatically restores any separator-attenuated vocal level back to its natural scale, and cleans up remaining compression residue together with unmatched BGM spans and sound effects (SFX) using a parallel Mel-Band Roformer ensemble.  
-> - **Secondary use cases (music vocal extraction, instrumental creation, and reverse BGM isolation)**: Even without reference audio, Voisolate works out of the box as a high-quality Mel-Band Roformer frontend to extract vocals from songs or remove vocals to create clean instrumentals (`--stem inst` / `--stem both`). Conversely, if you have an isolated voice/vocal track and a mixed recording with BGM, passing the voice track to `-r` with `-m subtract` lets you subtract the voice and extract only the BGM.
+> - **Primary use case: TTS / ASR dataset preprocessing**
+>   - When voice recordings contain noisy background music or songs and you have the candidate BGM or song files on hand, drop them into a folder and pass `-r / --reference`. Unused tracks can stay in the folder; Voisolate indexes and matches only what actually plays.
+>   - Matched tracks are canceled via phase inversion before neural separation, separator-attenuated vocal levels are restored to their natural scale, and remaining compression residue together with unmatched BGM spans and sound effects (SFX) are cleaned up by a parallel **Mel-Band Roformer** ensemble.
+> - **Secondary use cases: vocal extraction, instrumental creation, and BGM isolation**
+>   - Without reference audio, Voisolate works out of the box as a Mel-Band Roformer frontend to extract vocals from songs or remove vocals to create clean instrumentals (`--stem inst` / `--stem both`).
+>   - If you have an isolated voice/vocal track and a mixed recording with BGM, passing the voice track to `-r` with `-m subtract` cancels the voice and isolates the BGM alone.
 
 - [Why Voisolate?](#why-voisolate)
 - [Use Cases](#use-cases)
@@ -37,19 +43,35 @@
 
 When a single source separation model is forced to strip heavy accompaniment, sound effects, or overlapping songs all by itself, two problems consistently degrade the extracted speech:
 
-1. **Harsh, metallic vocal degradation**: Aggressive spectral masking shaves off natural vocal harmonics and introduces phase distortion, leaving a thin, "sizzling" or metallic texture in the high frequencies that directly harms TTS and ASR model training.
-2. **Singing bleed from vocal songs**: When a song with vocals plays behind the target speaker, a neural separator treats the background singer as vocals too and leaves the singing mixed into your training data.
+1. **Harsh, metallic vocal degradation**
+   - Aggressive spectral masking shaves off natural vocal harmonics and introduces phase distortion.
+   - This leaves a thin, "sizzling" or metallic texture in the high frequencies that directly harms TTS and ASR model training.
+2. **Singing bleed from vocal songs**
+   - When a song with vocals plays behind the target speaker, a neural separator treats the background singer as vocals too.
+   - As a result, background singing remains mixed into your training data.
 
 **Voisolate overcomes both limits with a parameter-free two-stage hybrid pipeline:**
 
-- **Stage 1: Automatic Reference Matching & Phase Cancellation**: Put any candidate BGM or song files (instrumental or vocal) that might be playing behind your voice data into a folder and pass `-r`. You do not need to sort out unused tracks or align timestamps. Voisolate detects where each track plays, follows volume ducking and fades, and cancels matched music linearly in the waveform domain before any neural model touches the audio.
-- **Stage 2: Automatic Level Restoration & Parallel Mel-Band Roformer `min_fft` Ensemble**: After matched music is largely removed in Stage 1, Voisolate runs two complementary Mel-Band Roformer specialists (**Big Beta 7** for BGM, accompaniment, and SFX separation and **Bleed Suppressor** for codec residue and bleed suppression) in parallel, combines their spectra via frequency-wise minimum magnitude (`min_fft`), and automatically compensates for internal separator normalization so the extracted voice keeps a consistent, natural volume scale. Lossy codec residue from cancelled BGM, spans where no reference track existed, and sound effects are all cleaned up together in one pass.
+- **Stage 1: Automatic Reference Matching & Phase Cancellation**
+  - Put any candidate BGM or song files (instrumental or vocal) that might be playing behind your voice data into a folder and pass `-r`. You do not need to sort out unused tracks or align timestamps manually.
+  - Voisolate detects where each track plays, follows volume ducking and fades, and cancels matched music linearly in the waveform domain before any neural model touches the audio.
+- **Stage 2: Automatic Level Restoration & Parallel Mel-Band Roformer `min_fft` Ensemble**
+  - After matched music is largely removed in Stage 1, Voisolate cleans up lossy codec residue (AAC, MP3, Ogg Vorbis, etc.) together with unmatched BGM spans and sound effects (SFX) in one pass.
+  - It runs two complementary Mel-Band Roformer specialists (**Big Beta 7** for BGM, accompaniment, and SFX separation, and **Bleed Suppressor** for codec residue and bleed suppression) in parallel, combines their spectra via frequency-wise minimum magnitude (`min_fft`), and restores internal separator attenuation so extracted voices keep a consistent, natural volume scale.
 
 ## Use Cases
 
-1. **TTS / ASR Dataset Preprocessing Pipeline (Primary)**: Extract clean, harmonic-rich speech from voice data backed by BGM, vocal songs, and SFX by combining folder-based reference phase cancellation (`-r`) with parallel Mel-Band Roformer cleanup.
-2. **Standalone Mel-Band Roformer Frontend for Vocal Extraction & Instrumental Creation**: Without `--reference`, run Voisolate directly on existing songs to extract clean vocals (`--stem vocals`, default), remove vocals to create instrumentals (`--stem inst`), or save both stems at once (`--stem both`).
-3. **Reverse Subtraction to Extract BGM from a Voice + BGM Mix**: In cases where you possess both a clean voice-only (or vocal-only) recording and a mixed track containing that voice plus BGM, pass the clean voice to `-r` with `-m subtract` to cancel the voice in the waveform domain and isolate the BGM alone at its original sample rate and channel count.
+### 1. TTS / ASR Dataset Preprocessing Pipeline (Primary)
+
+Extract clean, harmonic-rich speech from voice data backed by BGM, vocal songs, and SFX. Combining folder-based reference phase cancellation (`-r`) with parallel Mel-Band Roformer cleanup preserves natural vocal timbre without high-frequency sizzle.
+
+### 2. Standalone Mel-Band Roformer Frontend for Vocal Extraction & Instrumental Creation
+
+Without `--reference`, Voisolate runs directly on existing songs as a parallel Mel-Band Roformer `min_fft` frontend. You can extract clean vocals (`--stem vocals`, default), remove vocals to create instrumentals (`--stem inst`), or save both stems at once (`--stem both`) in a single command.
+
+### 3. Reverse Subtraction to Extract BGM from a Voice + BGM Mix
+
+In cases where you possess both a clean voice-only (or vocal-only) recording and a mixed track containing that voice plus BGM, pass the clean voice to `-r` with `-m subtract`. Voisolate cancels the voice in the waveform domain and isolates the BGM alone at its original sample rate and channel count.
 
 ## How It Works
 
@@ -57,22 +79,36 @@ When a single source separation model is forced to strip heavy accompaniment, so
 
 <img src="assets/reference-subtraction-en.png" alt="Stage 1: Candidate BGM and song folder indexing, sub-sample phase cancellation on matched spans, and clean hand-off of unmatched spans and SFX to Stage 2" width="840"><br>
 
-1. **Fast Candidate Indexing**: Voisolate extracts compact 20 Hz band features from every file in your `--reference` paths so dozens of full-length soundtrack and song files can be searched without holding raw waveforms in memory.
-2. **Sub-Sample Waveform Alignment**: Candidate matches are verified on the actual waveform to determine exact start offsets, continuous scene spans, loops, edit cuts, and subtle playback clock drift.
-3. **Fade-Tracking & Voice-Safe Linear Filtering**: Short adaptive linear filters follow volume ducking, fades, and stereo/5.1ch mix differences while preventing the filter from cancelling the uncorrelated foreground voice. Spans with no matching reference and uncorrelated sound effects pass untouched into Stage 2.
+1. **Fast Candidate Indexing**
+   - Voisolate extracts compact 20 Hz band features from every file in your `--reference` paths.
+   - Dozens of full-length soundtrack and song files can be searched quickly without holding raw waveforms in memory.
+2. **Sub-Sample Waveform Alignment**
+   - Candidate matches are verified on the actual waveform to determine exact start offsets, continuous scene spans, loops, edit cuts, and subtle playback clock drift.
+3. **Fade-Tracking & Voice-Safe Linear Filtering**
+   - Short adaptive linear filters follow volume ducking, fades, and stereo/5.1ch mix differences while preventing the filter from cancelling the uncorrelated foreground voice.
+   - Spans with no matching reference and uncorrelated sound effects pass untouched into Stage 2.
 
 ### Stage 2: Parallel Mel-Band Roformer Ensemble, Level Restoration & Streaming
 
 <img src="assets/roformer-ensemble-en.png" alt="Stage 2: Parallel Big Beta 7 and Bleed Suppressor combined via min_fft with automatic level restoration, constant RAM streaming, and stem outputs" width="840"><br>
 
-- **No Serial Stacking Artifacts**: Chaining multiple separation models one after another multiplies high-frequency loss. Parallel inference with `min_fft` rejects any noise, SFX, or codec residue suppressed by either specialist while preserving vocal harmonics agreed upon by both.
-- **Automatic Volume Scale Compensation**: Underlying separator backends attenuate outputs whenever input peaks exceed `0.9`. Voisolate tracks and inverts this scaling factor per stage so extracted voices maintain consistent natural levels and instrumental differencing (`input - vocals`) stays amplitude-accurate.
-- **Constant Memory for Multi-Hour Audio**: Long recordings are split on model-aligned 20-minute windows with overlap blending, and `min_fft` synthesis, instrumental differencing, and 24-bit FLAC encoding all stream block by block. Recordings over 2 hours run comfortably within 24 GB of RAM.
-- **Crash-Safe Stage Resume**: Intermediate float32 stage files are kept in a locked hidden work folder next to the output until final FLAC writing finishes. If a batch is interrupted by `Ctrl+C` or an out-of-memory kill, re-running the exact same command resumes from completed stages automatically.
+- **No Serial Stacking Artifacts**
+  - Chaining multiple separation models one after another multiplies high-frequency loss.
+  - Parallel inference with `min_fft` rejects any noise, SFX, or codec residue suppressed by either specialist while preserving vocal harmonics agreed upon by both.
+- **Automatic Volume Scale Compensation**
+  - Underlying separator backends attenuate outputs whenever input peaks exceed `0.9`.
+  - Voisolate tracks and inverts this scaling factor per stage so extracted voices maintain consistent natural levels and instrumental differencing (`input - vocals`) stays amplitude-accurate.
+- **Constant Memory for Multi-Hour Audio**
+  - Long recordings are split on model-aligned 20-minute windows with overlap blending, and `min_fft` synthesis, instrumental differencing, and 24-bit FLAC encoding all stream block by block.
+  - Recordings over 2 hours run comfortably within 24 GB of RAM.
+- **Crash-Safe Stage Resume**
+  - Intermediate float32 stage files are kept in a locked hidden work folder next to the output until final FLAC writing finishes.
+  - If a batch is interrupted by `Ctrl+C` or an out-of-memory kill, re-running the exact same command resumes from completed stages automatically.
 
 ## Installation
 
-**Voisolate requires Python 3.13 or later.** Audio and video containers are decoded through the FFmpeg libraries bundled with PyAV, so installing an external `ffmpeg` binary on your system is not required.
+**Voisolate requires Python 3.13 or later.**  
+Audio and video containers are decoded through the FFmpeg libraries bundled with PyAV, so installing an external `ffmpeg` binary on your system is not required.
 
 ### Install from PyPI
 
@@ -160,15 +196,26 @@ voisolate -i voice_01.voisolate-ensemble.flac -m separate --reprocess
 | `denoise` | Optional reference subtraction, followed by **Bleed Suppressor** noise reduction only | Speech or vocals already mostly isolated with slight room noise or bleed |
 | `subtract` | Linear reference cancellation only (no neural model is downloaded or run) | Pure waveform subtraction preserving original sample rate and channels (e.g., subtracting clean voice to isolate BGM) |
 
-- `--reference` is optional for `ensemble`, `separate`, and `denoise`, and required for `subtract`.
-- If `--reference` is provided but no track matches an input file, Voisolate prints a warning: model modes continue extracting with the neural pipeline, whereas `subtract` skips that input rather than writing an unchanged copy.
+`--reference` is optional for `ensemble`, `separate`, and `denoise`, and required for `subtract`.  
+If `--reference` is provided but no track matches an input file, Voisolate prints a warning: model modes continue extracting with the neural pipeline, whereas `subtract` skips that input rather than writing an unchanged copy.
 
 ### Inputs, Outputs, and Formats
 
-- **Accepted media**: `-i / --input` and `-r / --reference` accept individual files or folders (repeatable). Folders are scanned one level deep (non-recursive) for common audio and video containers (`wav`, `flac`, `mp3`, `m4a`, `aac`, `ogg`, `opus`, `mp4`, `mkv`, `webm`, `mov`, `ts`, `m2ts`, and more).
-- **24-bit FLAC output**: All outputs are written as lossless 24-bit FLAC without intermediate integer quantization. Peak normalization is applied only if the output waveform exceeds `1.0`.
-- **Sample rate & channels**: Model modes (`ensemble`, `separate`, `denoise`) automatically downmix multichannel audio (such as 5.1ch) to stereo and output **44.1 kHz stereo**. Pass `--match-input-format` if you need the saved file converted back to the input's sample rate and channel count (information lost during stereo 44.1 kHz processing is not restored). `subtract` always preserves the input's exact sample rate, frame count, and channels.
-- **Output file naming**:
+#### Accepted Media
+
+`-i / --input` and `-r / --reference` accept individual files or folders (repeatable). Folders are scanned one level deep (non-recursive) for common audio and video containers (`wav`, `flac`, `mp3`, `m4a`, `aac`, `ogg`, `opus`, `mp4`, `mkv`, `webm`, `mov`, `ts`, `m2ts`, and more).
+
+#### 24-bit FLAC Output
+
+All outputs are written as lossless 24-bit FLAC without intermediate integer quantization. Peak normalization is applied only if the output waveform exceeds `1.0`.
+
+#### Sample Rate and Channels
+
+Model modes (`ensemble`, `separate`, `denoise`) automatically downmix multichannel audio (such as 5.1ch) to stereo and output **44.1 kHz stereo**. Pass `--match-input-format` if you need the saved file converted back to the input's sample rate and channel count (information lost during stereo 44.1 kHz processing is not restored). `subtract` always preserves the input's exact sample rate, frame count, and channels.
+
+#### Output File Naming
+
+Output files are named by appending the mode and optional stage suffixes to the input filename:
 
 ```text
 voice_01.wav
@@ -188,10 +235,11 @@ voice_01.wav
 
 **Pass any original audio files that you want subtracted from your input via `-r / --reference`.**
 
-- **Unused tracks are completely harmless**: You can drop an entire soundtrack or BGM archive into one folder without checking which tracks play in each voice file. Unmatched candidates are ignored automatically, and spans where an unlisted BGM or SFX plays are still cleaned up by Stage 2.
-- **Works on both instrumental BGM and vocal songs**: Instrumental BGM, theme songs, and insert songs with vocals all cancel cleanly when the original track is provided.
-- **No manual trimming needed**: References do not need to match the input duration, start time, sample rate, or channel layout.
-- **Reverse subtraction (isolating BGM using a clean voice track)**: If you have a dry voice-only recording and a mixed version with BGM, pass the dry voice recording as `-r` with `-m subtract` to remove the voice and keep only the BGM.
+You can drop an entire soundtrack or BGM archive into one folder without checking which tracks play in each voice file. Unmatched candidates are ignored automatically, and spans where an unlisted BGM or SFX plays are still cleaned up by Stage 2.
+
+Reference subtraction works on both instrumental BGM and vocal songs, including theme songs and insert songs with singing. References do not need to match the input duration, start time, sample rate, or channel layout, and fade-ins or fade-outs are tracked automatically.
+
+If you have a dry voice-only recording and a mixed version with BGM, pass the dry voice recording as `-r` with `-m subtract` to remove the voice and keep only the BGM.
 
 > [!WARNING]  
 > **Use the exact same recording, and never pass the signal you want to keep into `--reference`.**  
@@ -215,7 +263,7 @@ print(result.output_path, result.sample_rate, result.frames, result.reference_ap
 
 ### Batch Dataset Preprocessing or Stem Extraction with Shared Model Weights (`Separator`)
 
-Keep `Separator` open in a `with` block to reuse indexed references and keep both Roformer models resident across an entire dataset (if GPU VRAM is tight, Voisolate automatically offloads the idle model to system RAM and swaps on demand):
+Keep `Separator` open in a `with` block to reuse indexed references and keep both Roformer models resident across an entire dataset. If GPU VRAM is tight, Voisolate automatically offloads the idle model to system RAM and swaps on demand.
 
 ```python
 from voisolate import ProgressUpdate, Separator

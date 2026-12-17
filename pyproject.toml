@@ -1,7 +1,7 @@
 [project]
 name = "voisolate"
 version = "1.0.0"
-description = "Voice extraction with optional reference-guided audio cancellation"
+description = "Voisolate: Crystal-clear voice isolation via reference cancellation and Mel-Band Roformer"
 readme = "Readme.md"
 license = "MIT"
 license-files = ["License.txt"]
