@@ -22,6 +22,7 @@ from scipy import signal
 from typer.testing import CliRunner
 
 from voisolate import (
+    VERSION,
     Canceller,
     ProgressUpdate,
     ReferenceTracks,
@@ -41,9 +42,10 @@ from voisolate.filtering import ReferenceEstimate, ReferenceFilter
 from voisolate.matching import Alignment, ReferenceIndex, WaveformAlignment
 from voisolate.mixing import ReferenceMixing
 from voisolate.roformer import _count_chunks, _load_separator_class, _resample_file
-from voisolate.separator import _WorkLock, work_directory_for
 from voisolate.spectral import SpectralTransform
 from voisolate.timeline import AlignmentAnchor, TimelineAlignment
+from voisolate.utils import WorkLock as _WorkLock
+from voisolate.utils import work_directory_for
 
 
 @pytest.mark.parametrize('sample_rate', [8000, 44100, 48000, 96000])
@@ -401,7 +403,7 @@ def test_cli_reference_folder_matches_explicit_files(tmp_path: Path) -> None:
     np.testing.assert_array_equal(sf.read(actual_path)[0], sf.read(expected_path)[0])
     assert sf.info(actual_path).subtype == 'PCM_24'
     assert read_voisolate_tags(actual_path) == {
-        'VOISOLATE_VERSION': '1.0.0',
+        'VOISOLATE_VERSION': VERSION,
         'VOISOLATE_MODE': 'subtract',
         'VOISOLATE_STEM': 'subtracted',
         'VOISOLATE_REFERENCE': 'applied',
@@ -459,7 +461,7 @@ def test_cli_saves_tagged_24_bit_flac(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     assert sf.info(output_path).subtype == 'PCM_24'
     assert read_voisolate_tags(output_path) == {
-        'VOISOLATE_VERSION': '1.0.0',
+        'VOISOLATE_VERSION': VERSION,
         'VOISOLATE_MODE': 'separate',
         'VOISOLATE_STEM': 'vocals',
         'VOISOLATE_REFERENCE': 'none',

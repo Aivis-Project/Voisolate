@@ -18,9 +18,17 @@ from rich.spinner import Spinner
 from rich.table import Table
 from rich.text import Text
 
-from voisolate import ProgressUpdate, SeparationMode, Separator, Stem, is_processed_audio, output_path_for
+from voisolate import (
+    VERSION,
+    ProgressUpdate,
+    SeparationMode,
+    Separator,
+    Stem,
+    is_processed_audio,
+    output_path_for,
+)
 from voisolate.progress import ProgressStage
-from voisolate.separator import PRODUCT_VERSION, work_directory_for
+from voisolate.utils import work_directory_for
 
 
 app = typer.Typer(
@@ -146,7 +154,7 @@ class CLIProgress:
         self.outcome: str | None = None
         self.live = Live(console=console, get_renderable=self.render, refresh_per_second=8, transient=True)
         # 実行条件は画面更新の外へ出し、端末の履歴にも残す
-        console.print(Rule(f'Voisolate {PRODUCT_VERSION}', style='bold cyan'))
+        console.print(Rule(f'Voisolate {VERSION}', style='bold cyan'))
         settings = Table.grid(padding=(0, 2))
         settings.add_column(style='bold')
         settings.add_column()
