@@ -1,0 +1,37 @@
+name: Deploy to PyPI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        type: boolean
+        required: true
+        description: 'Publish to PyPI (Production)'
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    name: Build and publish distribution
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Build wheel and sdist
+        run: pipx run build
+
+      - name: Publish to PyPI
+        if: ${{ github.event.inputs.publish_pypi == 'true' || github.event_name == 'push' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          verbose: true
